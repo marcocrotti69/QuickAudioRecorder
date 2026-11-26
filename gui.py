@@ -9,12 +9,12 @@ from PyQt6.QtWidgets import (QApplication, QSystemTrayIcon, QMenu, QMainWindow,
                              QPushButton, QFileDialog, QMessageBox, QGroupBox, 
                              QLineEdit, QFormLayout, QCheckBox, QSpinBox)
 from PyQt6.QtWidgets import QScrollArea, QFrame, QStyle
-from PyQt6.QtGui import (QIcon, QAction, QActionGroup, QColor, QPixmap, QPainter, QBrush, QKeySequence,
+from PyQt6.QtGui import (QIcon, QAction, QActionGroup, QColor, QPixmap, QPainter, QBrush, QPen, QKeySequence,
                          QGuiApplication, QCursor)
 from PyQt6.QtCore import pyqtSignal, QObject, Qt, QUrl, QMimeData, QDir, QEvent, QTimer, QStandardPaths
 import soundcard as sc
 import keyboard
-from audio_recorder import AudioRecorder, get_devices, get_outputs, default_device_names, DEFAULT, MATCH
+from audio_recorder import AudioRecorder, get_devices, get_outputs, default_device_names, DEFAULT, MATCH, AUTO
 from clipboard_utils import copy_file_to_clipboard
 import autostart
 
@@ -47,7 +47,8 @@ def device_choices():
     """(label, value) lists for the microphone and the system audio source,
     read fresh each time so a headset plugged in later shows up."""
     mic_name, out_name = default_device_names()
-    mics = [(f"Windows default ({mic_name})" if mic_name else "Windows default", DEFAULT),
+    mics = [("Automatic (headset, USB or Bluetooth mic if connected)", AUTO),
+            (f"Windows default ({mic_name})" if mic_name else "Windows default", DEFAULT),
             ("Same device as the system audio", MATCH)]
     mics += [(m["name"], m["id"]) for m in get_devices(include_loopback=False)]
     outputs = [(f"Windows default output ({out_name})" if out_name else "Windows default output", DEFAULT),
@@ -62,6 +63,7 @@ class SignalManager(QObject):
     hotkey = pyqtSignal(str)
     recording_notice = pyqtSignal(str)  # device lost while recording
     recording_warning = pyqtSignal(str)  # e.g. a silent source, recording goes on
+    audio_started = pyqtSignal()  # every device delivers audio: safe to start talking
 
 class HotkeyEdit(QLineEdit):
     """
@@ -302,8 +304,10 @@ class SettingsWindow(QMainWindow):
 
     def refresh_devices(self):
         """Re-reads the devices, keeping what is selected."""
-        keep_mic = self.combo_mic.currentData() or DEFAULT
-        keep_loop = self.combo_loop.currentData() or DEFAULT
+        # empty only the first time: the choices for a new install, which follow
+        # whatever headset or speakerphone is plugged in
+        keep_mic = self.combo_mic.currentData() or AUTO
+        keep_loop = self.combo_loop.currentData() or MATCH
         try:
             mics, outputs = device_choices()
         except Exception as e:
@@ -359,7 +363,7 @@ class SettingsWindow(QMainWindow):
         fmt_idx = self.combo_fmt.findText(data.get("format", "MP3"))
         if fmt_idx >= 0: self.combo_fmt.setCurrentIndex(fmt_idx)
 
-        self.select_data(self.combo_mic, data.get("device_id") or DEFAULT)
+        self.select_data(self.combo_mic, data.get("device_id") or AUTO)
         self.select_data(self.combo_loop, data.get("loopback_id") or DEFAULT)
 
         mode = data.get("tray_click_mode", "Last Used")
@@ -464,6 +468,7 @@ class TrayApplication(QObject):
         self.signals.hotkey.connect(self.on_hotkey)
         self.signals.recording_notice.connect(self.on_recording_notice)
         self.signals.recording_warning.connect(self.on_recording_warning)
+        self.signals.audio_started.connect(self.on_audio_started)
 
         # ticks while recording: elapsed time in the tooltip, auto stop
         self.rec_timer = QTimer(self)
@@ -476,6 +481,8 @@ class TrayApplication(QObject):
         self.icon_idle = self.disc_icon(QColor(80, 80, 80))
         self.icon_rec = self.disc_icon(QColor(220, 0, 0), "dot")
         self.icon_paused = self.disc_icon(QColor(230, 170, 0), "bars")
+        self.icon_waiting = self.disc_icon(QColor(140, 40, 40), "ring")
+        self.audio_flowing = False  # the devices deliver audio, the clock runs
 
         self.tray_icon = QSystemTrayIcon(self.icon_idle, self.app)
         self.tray_icon.setToolTip("Simple Audio Recorder (Idle)")
@@ -501,7 +508,8 @@ class TrayApplication(QObject):
 
     @staticmethod
     def disc_icon(color, mark=None):
-        """Coloured disc, with a white dot (recording) or two bars (paused)."""
+        """Coloured disc, with a white dot (recording), two bars (paused)
+        or a hollow ring (waiting for the device to deliver audio)."""
         pix = QPixmap(64, 64)
         pix.fill(Qt.GlobalColor.transparent)
         painter = QPainter(pix)
@@ -515,6 +523,12 @@ class TrayApplication(QObject):
         elif mark == "bars":
             painter.drawRect(21, 18, 8, 28)
             painter.drawRect(35, 18, 8, 28)
+        elif mark == "ring":
+            pen = QPen(QColor(255, 255, 255))
+            pen.setWidth(5)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(21, 21, 22, 22)
         painter.end()
         return QIcon(pix)
 
@@ -642,9 +656,10 @@ class TrayApplication(QObject):
             self.signals.recording_finished.emit(path if path else "", error if error else "")
 
         self.recorder = AudioRecorder(
-            mic_id=settings.get('device_id') or DEFAULT,
+            mic_id=settings.get('device_id') or AUTO,
             loopback_id=settings.get('loopback_id') or DEFAULT,
             on_warning=self.signals.recording_warning.emit,
+            on_audio_started=self.signals.audio_started.emit,
             source_mode=mode,
             output_folder=settings['output_folder'],
             output_format=settings['format'],
@@ -660,18 +675,33 @@ class TrayApplication(QObject):
         self.action_record_both.setEnabled(False)
         self.action_pause.setEnabled(True)
         self.action_stop.setEnabled(True)
-        self.tray_icon.setIcon(self.icon_rec)
-        self.tray_icon.setToolTip(f"Recording ({mode}) 00:00")
+        # red only once audio arrives: some devices take a second or two to wake up
+        self.audio_flowing = False
         self.rec_started = time.monotonic()
         self.rec_elapsed = 0
+        self.tray_icon.setIcon(self.icon_waiting)
+        self.update_recording_tooltip()
         self.rec_timer.start()
-        self.notify("Started", f"Recording {mode}", QSystemTrayIcon.MessageIcon.NoIcon, 1000)
+
+    def on_audio_started(self):
+        rec = self.recorder
+        if not rec or rec.stop_event.is_set() or self.audio_flowing:
+            return
+        self.audio_flowing = True
+        self.rec_started = time.monotonic()  # the clock starts with the audio
+        self.rec_elapsed = 0
+        self.tray_icon.setIcon(self.icon_paused if rec.paused else self.icon_rec)
+        self.update_recording_tooltip()
+        self.notify("Recording", f"Recording {self.last_mode}, you can start talking",
+                    QSystemTrayIcon.MessageIcon.NoIcon, 1500)
 
     def is_paused(self):
         return bool(self.recorder and self.recorder.paused)
 
     def elapsed_seconds(self):
-        """Time actually recorded, pauses left out."""
+        """Time actually recorded, pauses and the device start-up left out."""
+        if not self.audio_flowing:
+            return 0
         if self.is_paused():
             return self.rec_elapsed
         return self.rec_elapsed + time.monotonic() - self.rec_started
@@ -685,7 +715,7 @@ class TrayApplication(QObject):
             self.rec_started = time.monotonic()
             rec.resume()
             self.action_pause.setText("Pause Recording")
-            self.tray_icon.setIcon(self.icon_rec)
+            self.tray_icon.setIcon(self.icon_rec if self.audio_flowing else self.icon_waiting)
             self.notify("Resumed", f"Recording {self.last_mode}", QSystemTrayIcon.MessageIcon.NoIcon, 1000)
         else:
             self.rec_elapsed = self.elapsed_seconds()
@@ -696,6 +726,9 @@ class TrayApplication(QObject):
         self.update_recording_tooltip()
 
     def update_recording_tooltip(self):
+        if not self.audio_flowing and not self.is_paused():
+            self.tray_icon.setToolTip(f"Starting ({self.last_mode})... waiting for the device")
+            return
         minutes, seconds = divmod(int(self.elapsed_seconds()), 60)
         state = "Paused" if self.is_paused() else "Recording"
         self.tray_icon.setToolTip(f"{state} ({self.last_mode}) {minutes:02d}:{seconds:02d}")
@@ -769,6 +802,7 @@ class TrayApplication(QObject):
         self.tray_icon.setIcon(self.icon_idle)
         self.tray_icon.setToolTip("Simple Audio Recorder (Idle)")
         self.recorder = None
+        self.audio_flowing = False
 
         try:
             self.deliver_recording(path, error)

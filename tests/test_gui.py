@@ -49,6 +49,12 @@ def wait_for(cond, timeout=15):
     return False
 
 
+def start_and_wait_for_audio(tray, mode="mic"):
+    """The clock starts when the devices deliver audio, not when record is pressed."""
+    tray.start_recording(mode)
+    assert wait_for(lambda: tray.audio_flowing)
+
+
 def test_record_and_stop_from_tray(tray, tmp_path):
     tray.start_recording("mic")
     assert tray.action_stop.isEnabled()
@@ -101,7 +107,7 @@ def test_notifications_can_be_turned_off_but_errors_still_show(tray, monkeypatch
 
 
 def test_tooltip_shows_elapsed_time(tray):
-    tray.start_recording("mic")
+    start_and_wait_for_audio(tray)
     tray.rec_started -= 75
     tray.on_recording_tick()
     assert tray.tray_icon.toolTip() == "Recording (mic) 01:15"
@@ -110,7 +116,7 @@ def test_tooltip_shows_elapsed_time(tray):
 def test_auto_stop(tray):
     tray.settings_window.spin_auto_stop.setValue(1)
     tray.settings_window.apply_settings()
-    tray.start_recording("mic")
+    start_and_wait_for_audio(tray)
     time.sleep(0.2)
     tray.rec_started -= 59
     tray.on_recording_tick()
@@ -183,7 +189,7 @@ def test_exit_when_idle_quits_at_once(tray):
 # --- pause and resume -------------------------------------------------------
 
 def test_pause_and_resume_from_menu(tray):
-    tray.start_recording("mic")
+    start_and_wait_for_audio(tray)
     assert tray.action_pause.isEnabled()
     tray.toggle_pause()
     assert tray.recorder.paused
@@ -196,7 +202,7 @@ def test_pause_and_resume_from_menu(tray):
 
 
 def test_paused_time_is_not_counted(tray):
-    tray.start_recording("mic")
+    start_and_wait_for_audio(tray)
     tray.rec_started -= 30
     tray.toggle_pause()
     tray.rec_started -= 600  # ten minutes in pause
@@ -211,7 +217,7 @@ def test_paused_time_is_not_counted(tray):
 def test_pause_does_not_use_up_auto_stop(tray):
     tray.settings_window.spin_auto_stop.setValue(1)
     tray.settings_window.apply_settings()
-    tray.start_recording("mic")
+    start_and_wait_for_audio(tray)
     tray.rec_started -= 50
     tray.toggle_pause()
     tray.rec_started -= 600
@@ -246,8 +252,9 @@ def test_stop_while_paused_saves(tray, tmp_path):
 def test_new_install_defaults(tray, tmp_path):
     os.remove(gui.CONFIG_FILE)
     window = gui.SettingsWindow()
-    assert window.saved["device_id"] == "default"
-    assert window.saved["loopback_id"] == "default"
+    # follow whatever headset or speakerphone is plugged in
+    assert window.saved["device_id"] == "auto"
+    assert window.saved["loopback_id"] == "match"
     assert window.saved["output_folder"] == gui.default_output_folder()
     assert window.saved["output_folder"].endswith("QuickAudioRecorder")
     assert os.getcwd() not in window.saved["output_folder"]
@@ -261,20 +268,22 @@ def test_tray_menu_lists_and_chooses_devices(tray):
     import json
     tray.refresh_device_menus()
     mic_items = menu_items(tray.menu_mic)
-    assert mic_items[0] == ("Windows default (Fake Mic)", True)
+    assert mic_items[0] == ("Automatic (headset, USB or Bluetooth mic if connected)", True)
+    assert mic_items[1] == ("Windows default (Fake Mic)", False)
+    assert mic_items[2] == ("Same device as the system audio", False)
     assert ("Fake Mic", False) in mic_items
-    assert mic_items[1] == ("Same device as the system audio", False)
     loop_labels = [t for t, _ in menu_items(tray.menu_loop)]
     assert loop_labels[:2] == ["Windows default output (Fake Speakers)", "Same device as the microphone"]
 
-    next(a for a in tray.menu_loop.actions() if a.text() == "Same device as the microphone").trigger()
-    assert tray.settings["loopback_id"] == "match"
+    assert tray.settings["loopback_id"] == "match"  # new install
+    next(a for a in tray.menu_loop.actions() if a.text().startswith("Windows default output")).trigger()
+    assert tray.settings["loopback_id"] == "default"
     with open(gui.CONFIG_FILE) as f:
-        assert json.load(f)["loopback_id"] == "match"
-    assert tray.settings_window.combo_loop.currentData() == "match"
+        assert json.load(f)["loopback_id"] == "default"
+    assert tray.settings_window.combo_loop.currentData() == "default"
 
     tray.start_recording("mic")
-    assert tray.recorder.loopback_id == "match"
+    assert tray.recorder.loopback_id == "default"
 
 
 def test_device_plugged_in_later_shows_up(tray, fake_sc):
@@ -345,6 +354,32 @@ def test_post_processing_title_shows_the_ampersand(tray):
     from PyQt6.QtWidgets import QGroupBox
     titles = [g.title() for g in tray.settings_window.findChildren(QGroupBox)]
     assert "Post-Processing && Clipboard" in titles  # rendered as "Post-Processing & Clipboard"
+
+
+def test_waits_for_the_device_before_turning_red(tray, fake_sc):
+    fake_sc.mic.start_delay = 1.0  # a speakerphone waking up
+    tray.start_recording("mic")
+    QApplication.instance().processEvents()
+    assert tray.tray_icon.icon().cacheKey() == tray.icon_waiting.cacheKey()
+    assert tray.tray_icon.toolTip() == "Starting (mic)... waiting for the device"
+    assert tray.elapsed_seconds() == 0
+    assert wait_for(lambda: tray.audio_flowing)
+    assert tray.tray_icon.icon().cacheKey() == tray.icon_rec.cacheKey()
+    tray.on_recording_tick()
+    assert tray.tray_icon.toolTip() == "Recording (mic) 00:00"  # the clock starts with the audio
+
+
+def test_pause_while_waiting_for_the_device(tray, fake_sc):
+    fake_sc.mic.start_delay = 1.0
+    tray.start_recording("mic")
+    tray.toggle_pause()
+    assert tray.tray_icon.icon().cacheKey() == tray.icon_paused.cacheKey()
+    assert wait_for(lambda: tray.audio_flowing)
+    # audio arrived while paused: stays paused, clock at zero
+    assert tray.tray_icon.icon().cacheKey() == tray.icon_paused.cacheKey()
+    assert tray.elapsed_seconds() == 0
+    tray.toggle_pause()
+    assert tray.tray_icon.icon().cacheKey() == tray.icon_rec.cacheKey()
 
 
 def test_autostart_checkbox_follows_the_system(tray):

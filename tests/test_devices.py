@@ -9,7 +9,7 @@ import pytest
 import soundfile as sf
 
 import audio_recorder
-from audio_recorder import DEFAULT, MATCH, device_family
+from audio_recorder import AUTO, DEFAULT, MATCH, device_family
 from conftest import FakeDevice
 
 
@@ -205,6 +205,93 @@ def test_linux_mic_follows_the_output(fake_sc, tmp_path):
     data, sr, error, warnings = run(tmp_path, mode="mic", mic_id=MATCH)
     assert not error and not warnings
     assert has_tone(data, sr, 300)
+
+
+@pytest.fixture
+def external(monkeypatch):
+    """Which fake devices count as USB / Bluetooth: names put in this set."""
+    names = set()
+    monkeypatch.setattr(audio_recorder, "is_external", lambda dev, capture=True: dev.name in names)
+    return names
+
+
+@pytest.fixture
+def speakerphone(fake_sc, external):
+    """A Jabra Speak2 plugged in by USB; Windows keeps the laptop as default."""
+    mic = FakeDevice("Tel. viva voce annull. eco (Jabra Speak2 40 UC)", freq=300.0, channels=1)
+    loop = FakeDevice("Tel. viva voce annull. eco (Jabra Speak2 40 UC)", freq=700.0, isloopback=True)
+    loop.id = "jabra-out"
+    fake_sc.mics.append(mic)  # not the default
+    fake_sc.loops.append(loop)
+    fake_sc.speakers.append(types.SimpleNamespace(name=loop.name, id=loop.id))
+    external.add(mic.name)
+    return mic, loop
+
+
+def test_auto_prefers_a_plugged_in_mic(speakerphone, tmp_path):
+    data, sr, error, warnings = run(tmp_path, mode="mic", mic_id=AUTO)
+    assert not error and not warnings
+    assert has_tone(data, sr, 300), "recorded the laptop mic, not the speakerphone"
+    assert not has_tone(data, sr, 440)
+
+
+def test_auto_with_system_audio_from_the_same_device(speakerphone, tmp_path):
+    """The recommended setup: mic Automatic, system audio Same device as the microphone."""
+    data, sr, error, warnings = run(tmp_path, mic_id=AUTO, loopback_id=MATCH)
+    assert not error and not warnings
+    assert has_tone(data, sr, 300) and has_tone(data, sr, 700)
+    assert not has_tone(data, sr, 440) and not has_tone(data, sr, 1000)
+
+
+def test_auto_without_external_mics_uses_the_default(fake_sc, external, tmp_path):
+    data, sr, error, warnings = run(tmp_path, mode="mic", mic_id=AUTO)
+    assert not error and not warnings
+    assert has_tone(data, sr, 440)
+
+
+def test_auto_with_two_external_mics_prefers_the_one_you_listen_on(speakerphone, bluetooth_headset,
+                                                                    external, tmp_path):
+    headset_mic, _ = bluetooth_headset
+    external.add(headset_mic.name)
+    # the default output is the headset (bluetooth_headset fixture): its mic wins over the Jabra
+    data, sr, error, _ = run(tmp_path, mode="mic", mic_id=AUTO)
+    assert not error
+    assert has_tone(data, sr, 300)
+    r = audio_recorder.AudioRecorder(AUTO, "mic", str(tmp_path))
+    assert r._get_device(False).name == headset_mic.name
+
+
+def test_is_external_linux_ids(monkeypatch):
+    monkeypatch.setattr(audio_recorder.sys, "platform", "linux")
+    dev = lambda i: types.SimpleNamespace(id=i, name="x")
+    assert audio_recorder.is_external(dev("alsa_input.usb-Jabra_Speak2_40-00.mono-fallback"))
+    assert audio_recorder.is_external(dev("bluez_input.00_1B_66_AA_BB_CC.0"))
+    assert not audio_recorder.is_external(dev("alsa_input.pci-0000_00_1f.3.analog-stereo"))
+    assert not audio_recorder.is_external(dev("RDPSource"))
+
+
+def test_is_external_unknown_id_on_windows(monkeypatch):
+    monkeypatch.setattr(audio_recorder.sys, "platform", "win32")
+    assert not audio_recorder.is_external(types.SimpleNamespace(id="Fake Mic", name="Fake Mic"))
+
+
+def test_audio_started_is_reported_once_the_device_delivers(fake_sc, tmp_path):
+    fake_sc.mic.start_delay = 0.8
+    started = []
+    done = threading.Event()
+    rec = audio_recorder.AudioRecorder(
+        "Fake Mic", "mic", str(tmp_path), "wav",
+        on_audio_started=lambda: started.append(time.monotonic()),
+        on_finish_callback=lambda p, e: done.set())
+    t0 = time.monotonic()
+    rec.start()
+    time.sleep(0.4)
+    assert not started, "reported before the device delivered audio"
+    time.sleep(1.0)
+    assert len(started) == 1 and started[0] - t0 >= 0.8
+    rec.stop()
+    assert done.wait(30)
+    assert len(started) == 1
 
 
 def test_silent_source_warns_after_30_seconds(fake_sc, tmp_path, monkeypatch):

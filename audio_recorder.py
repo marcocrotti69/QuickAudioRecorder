@@ -9,6 +9,7 @@ import os
 import lameenc
 import numpy as np
 import re
+import sys
 import tempfile
 
 # device choices besides a device id
@@ -17,6 +18,8 @@ DEFAULT = "default"  # Windows default, looked up when recording starts
 # device; for the mic, the mic of the output's device (a Bluetooth headset
 # becomes the default output when it connects, its mic often doesn't).
 MATCH = "match"
+# mic only: a USB or Bluetooth mic when one is plugged in, else the default
+AUTO = "auto"
 
 # a source quieter than this (peak) is muted or the wrong device, not just quiet
 SILENCE_PEAK = 1e-4  # -80 dBFS
@@ -37,6 +40,34 @@ def device_family(name, device_id=None):
     m = re.match(r"^(?:alsa|bluez)_(?:input|output|card)\.(.+)\.[^.]+$",
                  loopback_output_id(device_id or ""))
     return m.group(1).lower() if m else None
+
+_MMDEVICES = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio"
+_PKEY_DEVICE_INSTANCE = "{b3f8fa53-0004-438e-9003-51a46e139bfc},2"
+
+def is_external(device, capture=True):
+    """True for a USB or Bluetooth device (headset, speakerphone, USB mic),
+    False for the laptop's own audio, virtual cables, or when unsure.
+
+    Windows: the endpoint's hardware path in the registry, e.g.
+      '{1}.USB\\VID_0B0E&PID_AE6D...' (Jabra) vs '{1}.INTELAUDIO\\FUNC_01...' (built in).
+    Linux: the PulseAudio id, 'alsa_input.usb-...' or 'bluez_input....'.
+    """
+    device_id = str(getattr(device, "id", "") or "")
+    if sys.platform == "win32":
+        m = re.search(r"\.\{([0-9a-fA-F-]{36})\}$", device_id)
+        if not m:
+            return False
+        try:
+            import winreg
+            kind = "Capture" if capture else "Render"
+            path = rf"{_MMDEVICES}\{kind}\{{{m.group(1)}}}\Properties"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
+                instance, _ = winreg.QueryValueEx(key, _PKEY_DEVICE_INSTANCE)
+        except OSError:
+            return False
+        instance = str(instance).upper()
+        return "USB\\" in instance or "BTH" in instance
+    return bool(re.match(r"^(alsa_(input|output)\.usb-|bluez_)", device_id))
 
 def loopback_output_id(device_id):
     """The output a loopback device records. On Windows they share the id,
@@ -107,6 +138,9 @@ class RawRecorder(threading.Thread):
         self.error = None
         self.frames = 0  # written so far, kept if the device is lost midway
         self.peak = 0.0  # loudest sample written, to spot a muted source
+        # set when the device delivers its first audio: some (a Jabra Speak2
+        # waking up) take over a second after being opened
+        self.started = threading.Event()
 
     def _probe_params(self):
         """Find working (samplerate, channels) for this device."""
@@ -153,6 +187,7 @@ class RawRecorder(threading.Thread):
                 with self.device.recorder(samplerate=samplerate, channels=channels) as mic:
                     while not self.stop_event.is_set():
                         data = mic.record(numframes=2048)
+                        self.started.set()
                         if self.pause_event.is_set():
                             # keep reading while paused, otherwise the device buffer
                             # fills up and old audio comes out after resuming
@@ -175,7 +210,7 @@ class AudioRecorder(threading.Thread):
     """
     def __init__(self, mic_id, source_mode, output_folder, output_format="mp3",
                  normalize=False, mono=False, on_finish_callback=None, on_progress=None,
-                 on_notice=None, loopback_id=DEFAULT, on_warning=None):
+                 on_notice=None, loopback_id=DEFAULT, on_warning=None, on_audio_started=None):
         super().__init__()
         self.mic_id = mic_id or DEFAULT
         self.loopback_id = loopback_id or DEFAULT
@@ -188,6 +223,7 @@ class AudioRecorder(threading.Thread):
         self.on_progress = on_progress  # called with 0..1 while saving
         self.on_notice = on_notice  # called with a message if a device is lost
         self.on_warning = on_warning  # called with a message, the recording goes on
+        self.on_audio_started = on_audio_started  # called once, when every source delivers audio
 
         self.recording = False
         self.stop_event = threading.Event()
@@ -217,7 +253,26 @@ class AudioRecorder(threading.Thread):
                 return found
         return sc.default_speaker()
 
+    def _find_auto_mic(self):
+        """A plugged-in USB / Bluetooth mic beats the laptop's, whatever Windows
+        made the default. With several: the one of the device you listen on,
+        then the Windows default, then the first one found."""
+        external = [m for m in sc.all_microphones() if is_external(m, capture=True)]
+        if not external:
+            return sc.default_microphone()
+        output = self._output_for_mic()
+        family = device_family(output.name, getattr(output, "id", None))
+        found = next((m for m in external
+                      if family and device_family(m.name, getattr(m, "id", None)) == family), None)
+        if found:
+            return found
+        default = sc.default_microphone()
+        found = next((m for m in external if m.id == default.id), None)
+        return found or external[0]
+
     def _find_mic(self):
+        if self.mic_id == AUTO:
+            return self._find_auto_mic()
         if self.mic_id == MATCH:
             output = self._output_for_mic()
             family = device_family(output.name, getattr(output, "id", None))
@@ -344,7 +399,12 @@ class AudioRecorder(threading.Thread):
             # 3. Wait for the stop signal. A recorder only ends on its own when
             # its device is lost, then stop and save what was captured so far.
             warned = set()
-            while not self.stop_event.wait(0.5):
+            announced = False
+            while not self.stop_event.wait(0.1):
+                if not announced and all(r.started.is_set() for r in self.recorders):
+                    announced = True
+                    if self.on_audio_started:
+                        self.on_audio_started()
                 self._check_silence(warned)
                 lost = next((r for r in self.recorders if not r.is_alive()), None)
                 if lost:

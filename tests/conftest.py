@@ -28,6 +28,8 @@ class FakeStream:
         return False
 
     def record(self, numframes):
+        if self.pos == 0 and self.device.start_delay:
+            time.sleep(self.device.start_delay)  # a device waking up (Jabra Speak2: ~1.3 s)
         if self.device.die_after is not None and self.pos >= self.device.die_after:
             raise RuntimeError("device lost")
         # pace like a real device so a recording thread doesn't spin
@@ -43,7 +45,7 @@ class FakeDevice:
 
     def __init__(self, name, freq=440.0, amplitude=0.5, channels=2,
                  isloopback=False, speed=20.0, fail_with=None, rates=None,
-                 die_after=None):
+                 die_after=None, start_delay=0.0):
         self.name = name
         self.id = name
         self.freq = freq
@@ -54,6 +56,7 @@ class FakeDevice:
         self.fail_with = fail_with
         self.rates = rates
         self.die_after = die_after  # frames recorded before it gets unplugged
+        self.start_delay = start_delay  # seconds before the first audio arrives
 
     def recorder(self, samplerate, channels=None, blocksize=None):
         if self.rates is not None and samplerate not in self.rates:

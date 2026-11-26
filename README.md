@@ -75,10 +75,11 @@ https://github.com/user-attachments/assets/14238816-c1ee-4914-9211-5f0007bfe999
     -   **Global Hotkeys:** Start/Stop recording from anywhere (e.g., `Ctrl+Alt+R`).
     -   **Tray Icon:** Left-click to toggle recording immediately.
     -   **Pause / Resume:** From the tray menu or a hotkey. The paused stretch is left out of the file, and in "Both" mode mic and system audio pause together.
-    -   **Visual Feedback:** Tray icon turns red while recording (hover it to see how long), yellow with two bars while paused, and orange while saving, filling up as the file gets written.
+    -   **Visual Feedback:** Tray icon shows a dark red ring until the devices actually deliver audio (a speakerphone can take a second to wake up), then turns red while recording (hover it to see how long), yellow with two bars while paused, and orange while saving, filling up as the file gets written.
     -   **Start at login:** "Start with Windows" in the settings adds the app to Task Manager's startup apps (no admin rights needed); on Linux it adds an entry to `~/.config/autostart`. The checkbox always shows the real state, also if you turn it off from Task Manager or your desktop settings.
     -   **Auto-Stop:** Optionally stop and save after a set number of minutes of recording (pauses don't count).
 -   **Devices:**
+    -   **Automatic microphone** (the default): a USB or Bluetooth mic (headset, speakerphone, USB mic) is used as soon as it is plugged in, even when Windows keeps the laptop mic as its default. With several plugged in, the one of the device you are listening on wins.
     -   **Windows default** microphone and output, looked up when you start recording, so a headset plugged in after the app started is used right away.
     -   **System audio from the same device as the microphone:** headset with headset, speakerphone with speakerphone, whatever the Windows default output is.
     -   **Microphone from the same device as the system audio:** when a Bluetooth headset connects, Windows makes it the default output but often leaves the laptop mic as the default input; this picks the headset's own mic. With the system audio on "Windows default output", mic and system audio both follow the headset you plug in.
