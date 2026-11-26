@@ -13,7 +13,10 @@ import tempfile
 
 # device choices besides a device id
 DEFAULT = "default"  # Windows default, looked up when recording starts
-MATCH = "match"      # loopback only: the output of the same device as the mic
+# Same device as the other side: for the loopback, the output of the mic's
+# device; for the mic, the mic of the output's device (a Bluetooth headset
+# becomes the default output when it connects, its mic often doesn't).
+MATCH = "match"
 
 # a source quieter than this (peak) is muted or the wrong device, not just quiet
 SILENCE_PEAK = 1e-4  # -80 dBFS
@@ -199,6 +202,34 @@ class AudioRecorder(threading.Thread):
     def _get_device(self, is_loopback):
         if is_loopback:
             return self._get_loopback()
+        # looked up once per recording: "both" with the loopback following
+        # the mic asks again, and a fallback should warn only once
+        if getattr(self, "_mic", None) is None:
+            self._mic = self._find_mic()
+        return self._mic
+
+    def _output_for_mic(self):
+        """The output the mic should match: the chosen one, else the Windows default."""
+        if self.loopback_id not in (DEFAULT, MATCH):
+            wanted = loopback_output_id(self.loopback_id)
+            found = next((s for s in sc.all_speakers() if str(s.id) == wanted), None)
+            if found:
+                return found
+        return sc.default_speaker()
+
+    def _find_mic(self):
+        if self.mic_id == MATCH:
+            output = self._output_for_mic()
+            family = device_family(output.name, getattr(output, "id", None))
+            found = next((m for m in sc.all_microphones()
+                          if family and device_family(m.name, getattr(m, "id", None)) == family), None)
+            if found:
+                return found
+            # speakers or an HDMI monitor: no mic of their own
+            if self.on_warning:
+                self.on_warning(f"'{output.name}' has no microphone of its own, "
+                                "recording the default microphone instead.")
+            return sc.default_microphone()
         if self.mic_id == DEFAULT:
             return sc.default_microphone()
         try:

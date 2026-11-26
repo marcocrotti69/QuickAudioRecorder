@@ -145,6 +145,68 @@ def test_missing_devices_are_reported(fake_sc, tmp_path):
     assert "plugged in" in error
 
 
+@pytest.fixture
+def bluetooth_headset(fake_sc):
+    """What Windows 11 does when the BH70 connects over the PC's Bluetooth:
+    the headset becomes the default output, the default mic stays the laptop's."""
+    mic = FakeDevice("Cuffia auricolare (Yealink BH70)", freq=300.0, channels=1)
+    loop = FakeDevice("Cuffie (Yealink BH70)", freq=700.0, isloopback=True)
+    speaker = types.SimpleNamespace(name="Cuffie (Yealink BH70)", id=loop.id)
+    fake_sc.mics.append(mic)  # not first: not the default mic
+    fake_sc.loops.append(loop)
+    fake_sc.speakers.append(speaker)
+    fake_sc.default_speaker = lambda: speaker
+    return mic, loop
+
+
+def test_mic_follows_the_output_device(bluetooth_headset, tmp_path):
+    data, sr, error, warnings = run(tmp_path, mode="mic", mic_id=MATCH)
+    assert not error and not warnings
+    assert has_tone(data, sr, 300), "recorded the laptop mic instead of the headset"
+    assert not has_tone(data, sr, 440)
+
+
+def test_both_follow_the_default_output(bluetooth_headset, tmp_path):
+    """Mic "same device" + system audio "same device": both follow the default output."""
+    data, sr, error, warnings = run(tmp_path, mic_id=MATCH, loopback_id=MATCH)
+    assert not error and not warnings
+    assert has_tone(data, sr, 300) and has_tone(data, sr, 700)
+    assert not has_tone(data, sr, 440) and not has_tone(data, sr, 1000)
+
+
+def test_mic_follows_a_chosen_output(bluetooth_headset, fake_sc, tmp_path):
+    # default output back to the laptop speakers, headset chosen by hand
+    laptop = fake_sc.speakers[0]
+    fake_sc.default_speaker = lambda: laptop
+    _, loop = bluetooth_headset
+    data, sr, error, _ = run(tmp_path, mic_id=MATCH, loopback_id=loop.id)
+    assert not error
+    assert has_tone(data, sr, 300) and has_tone(data, sr, 700)
+
+
+def test_mic_fallback_when_the_output_has_no_mic(fake_sc, tmp_path):
+    speaker = types.SimpleNamespace(name="LG ULTRAFINE (NVIDIA High Definition Audio)", id="hdmi")
+    fake_sc.default_speaker = lambda: speaker
+    fake_sc.loops.append(FakeDevice(speaker.name, freq=1000.0, isloopback=True))
+    fake_sc.loops[-1].id = "hdmi"
+    data, sr, error, warnings = run(tmp_path, mode="mic", mic_id=MATCH)
+    assert not error
+    assert has_tone(data, sr, 440)  # the default mic
+    assert len(warnings) == 1 and "no microphone of its own" in warnings[0]
+
+
+def test_linux_mic_follows_the_output(fake_sc, tmp_path):
+    mic = FakeDevice("Yealink BH70 Mono", freq=300.0, channels=1)
+    mic.id = "alsa_input.usb-Yealink_BH70-00.mono-fallback"
+    speaker = types.SimpleNamespace(name="Yealink BH70 Analog Stereo",
+                                    id="alsa_output.usb-Yealink_BH70-00.analog-stereo")
+    fake_sc.mics.append(mic)
+    fake_sc.default_speaker = lambda: speaker
+    data, sr, error, warnings = run(tmp_path, mode="mic", mic_id=MATCH)
+    assert not error and not warnings
+    assert has_tone(data, sr, 300)
+
+
 def test_silent_source_warns_after_30_seconds(fake_sc, tmp_path, monkeypatch):
     monkeypatch.setattr(audio_recorder, "SILENCE_CHECK_SECONDS", 5)
     fake_sc.mic.amplitude = 0.0  # muted mic, the system audio plays on

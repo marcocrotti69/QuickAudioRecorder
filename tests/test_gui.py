@@ -263,6 +263,7 @@ def test_tray_menu_lists_and_chooses_devices(tray):
     mic_items = menu_items(tray.menu_mic)
     assert mic_items[0] == ("Windows default (Fake Mic)", True)
     assert ("Fake Mic", False) in mic_items
+    assert mic_items[1] == ("Same device as the system audio", False)
     loop_labels = [t for t, _ in menu_items(tray.menu_loop)]
     assert loop_labels[:2] == ["Windows default output (Fake Speakers)", "Same device as the microphone"]
 

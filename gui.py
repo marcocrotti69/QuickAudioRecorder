@@ -47,7 +47,8 @@ def device_choices():
     """(label, value) lists for the microphone and the system audio source,
     read fresh each time so a headset plugged in later shows up."""
     mic_name, out_name = default_device_names()
-    mics = [(f"Windows default ({mic_name})" if mic_name else "Windows default", DEFAULT)]
+    mics = [(f"Windows default ({mic_name})" if mic_name else "Windows default", DEFAULT),
+            ("Same device as the system audio", MATCH)]
     mics += [(m["name"], m["id"]) for m in get_devices(include_loopback=False)]
     outputs = [(f"Windows default output ({out_name})" if out_name else "Windows default output", DEFAULT),
                ("Same device as the microphone", MATCH)]

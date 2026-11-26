@@ -81,6 +81,7 @@ https://github.com/user-attachments/assets/14238816-c1ee-4914-9211-5f0007bfe999
 -   **Devices:**
     -   **Windows default** microphone and output, looked up when you start recording, so a headset plugged in after the app started is used right away.
     -   **System audio from the same device as the microphone:** headset with headset, speakerphone with speakerphone, whatever the Windows default output is.
+    -   **Microphone from the same device as the system audio:** when a Bluetooth headset connects, Windows makes it the default output but often leaves the laptop mic as the default input; this picks the headset's own mic. With the system audio on "Windows default output", mic and system audio both follow the headset you plug in.
     -   Switch microphone and system audio source straight from the tray menu. The lists are read again every time the menu opens.
     -   **Silence check:** if a source stays completely silent for its first 30 seconds (muted mic, wrong output), the tray warns you while you can still fix it.
 -   **Unplug Safety:** If a device is lost mid-recording (unplugged mic, headset out of range), the recording stops and everything captured up to that point is saved. The tray shows which device was lost.
