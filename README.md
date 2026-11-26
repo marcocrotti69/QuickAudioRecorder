@@ -93,6 +93,13 @@ https://github.com/user-attachments/assets/14238816-c1ee-4914-9211-5f0007bfe999
 2.  Download `QuickAudioRecorder.exe`, or `QuickAudioRecorder-arm64.exe` on a Windows ARM device (e.g. a Snapdragon laptop).
 3.  Run it! (No installation required).
 
+**Linux** (experimental, see [below](#linux-experimental)): download `QuickAudioRecorder-linux-x86_64`, then
+```bash
+chmod +x QuickAudioRecorder-linux-x86_64
+./QuickAudioRecorder-linux-x86_64
+```
+It runs on Ubuntu 22.04 or newer and on distributions of the same age (Debian 12, recent Fedora and Mint). It uses the desktop's own graphics and sound libraries (`libEGL`, `libpulse`), which every desktop install has.
+
 The exe is built by [GitHub Actions](.github/workflows/release.yml) straight from the tagged source, and each release has a `.sha256` file to check the download against. Some antivirus scanners flag PyInstaller apps in general. If you would rather not trust a binary, [build it yourself](#build-from-source).
 
 ## Usage
@@ -131,6 +138,7 @@ To create the standalone executable:
 pip install pyinstaller
 pyinstaller --noconsole --onefile --noupx --name QuickAudioRecorder main.py
 ```
+On Linux build on the oldest distribution you want to support (the release workflow uses Ubuntu 22.04), with a Python that has its shared library (`libpython3.x.so`): PyInstaller needs it.
 
 ## License
 
