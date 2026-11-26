@@ -21,6 +21,10 @@ MATCH = "match"
 # mic only: a USB or Bluetooth mic when one is plugged in, else the default
 AUTO = "auto"
 
+# MP3 kbps by channel count. A fixed 192 made a mono file as big as a stereo
+# one; 64 kbps mono is plenty for speech (meetings, notes) and a third of the size.
+MP3_BITRATE = {1: 64, 2: 192}
+
 # a source quieter than this (peak) is muted or the wrong device, not just quiet
 SILENCE_PEAK = 1e-4  # -80 dBFS
 SILENCE_CHECK_SECONDS = 30
@@ -570,7 +574,7 @@ class AudioRecorder(threading.Thread):
 
         if self.output_format == "mp3":
             encoder = lameenc.Encoder()
-            encoder.set_bit_rate(192)
+            encoder.set_bit_rate(MP3_BITRATE[min(channels, 2)])
             encoder.set_in_sample_rate(samplerate)
             encoder.set_channels(channels)
             encoder.set_quality(2)

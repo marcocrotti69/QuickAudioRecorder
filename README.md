@@ -66,7 +66,7 @@ https://github.com/user-attachments/assets/14238816-c1ee-4914-9211-5f0007bfe999
     -   🎤 **Microphone:** Record your voice.
     -   🔊 **System Audio:** Record what you hear (Loopback).
     -   🎙️+🔊 **Both:** Record both tracks simultaneously (mixed).
--   **Output:** MP3, WAV or FLAC, optionally saved as mono for smaller voice clips.
+-   **Output:** MP3, WAV or FLAC, optionally saved as mono for smaller voice clips (MP3 at 64 kbps mono instead of 192 kbps stereo, about a third of the size; WAV and FLAC half the size).
 -   **Post-Processing:**
     -   **Auto-Normalize:** Automatically adjusts volume to optimal levels after recording. In "Both" mode, mic and system audio are leveled separately first, so a quiet voice is not buried under loud system audio.
     -   **Clipboard Integration:** Automatically copies the file (or file path) to your clipboard.

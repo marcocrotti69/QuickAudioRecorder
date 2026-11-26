@@ -34,6 +34,20 @@ def test_both_contains_mic_and_system_audio(fake_sc, tmp_path):
         assert spectrum[np.abs(freqs - f) < 3].max() > peak * 0.3, f"{f} Hz missing"
 
 
+def test_mono_mp3_is_a_third_of_the_size(fake_sc, tmp_path):
+    """192 kbps for stereo, 64 kbps for mono: mono used to be just as big."""
+    stereo, error = record(tmp_path / "stereo", "loopback", seconds=1.0, output_format="mp3")
+    assert not error
+    mono, error = record(tmp_path / "mono", "loopback", seconds=1.0, output_format="mp3", mono=True)
+    assert not error
+    rate = lambda p: os.path.getsize(p) * 8 / sf.info(p).duration / 1000
+    assert sf.info(mono).channels == 1 and sf.info(stereo).channels == 2
+    assert 55 < rate(mono) < 75, f"mono {rate(mono):.0f} kbps"
+    assert 170 < rate(stereo) < 210, f"stereo {rate(stereo):.0f} kbps"
+    data, sr = sf.read(mono)
+    assert abs(dominant_freq(data, sr) - 1000) < 5  # still the same sound
+
+
 def test_normalize_lifts_quiet_recording(fake_sc, tmp_path):
     fake_sc.mic.amplitude = 0.05
     path, error = record(tmp_path, "mic", output_format="wav", normalize=True)

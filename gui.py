@@ -215,7 +215,10 @@ class SettingsWindow(QMainWindow):
         
         self.combo_fmt = QComboBox()
         self.combo_fmt.addItems(["MP3", "WAV", "FLAC"])
-        self.chk_mono = QCheckBox("Save as mono (half the size, good for voice)")
+        self.chk_mono = QCheckBox("Save as mono (smaller files, plenty for voice)")
+        self.chk_mono.setToolTip("MP3: 64 kbps instead of 192, about a third of the size. "
+                                 "WAV and FLAC: half the size. Meeting audio loses nothing: "
+                                 "microphones and call audio are mono anyway.")
         
         layout_out.addRow("Folder:", layout_folder_inner)
         layout_out.addRow("Format:", self.combo_fmt)
