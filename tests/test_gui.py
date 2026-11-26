@@ -12,13 +12,16 @@ import gui
 
 @pytest.fixture
 def tray(fake_sc, tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)  # settings.json and icons land here
+    monkeypatch.chdir(tmp_path)  # a legacy settings.json would be looked for here
+    monkeypatch.setattr(gui, "CONFIG_FILE", str(tmp_path / "appdata" / "settings.json"))
     monkeypatch.setattr(gui, "sc", fake_sc)
-    monkeypatch.setattr(gui, "get_devices", lambda include_loopback=False: [{"id": "Fake Mic", "name": "Fake Mic"}])
+    monkeypatch.setattr(gui.keyboard, "add_hotkey", lambda *a, **k: None)
     app = QApplication.instance() or QApplication([])
     t = gui.TrayApplication(app)
+    monkeypatch.setattr(t, "quit_app", lambda: setattr(t, "quit_called", True))
     t.settings_window.lbl_folder.setText(str(tmp_path / "out"))
     t.settings_window.combo_fmt.setCurrentText("WAV")
+    t.settings_window.apply_settings()
     yield t
     if t.recorder:
         t.recorder.stop()
@@ -78,6 +81,7 @@ def test_notifications_can_be_turned_off_but_errors_still_show(tray, monkeypatch
     shown = []
     monkeypatch.setattr(tray.tray_icon, "showMessage", lambda title, *a: shown.append(title))
     tray.settings_window.chk_notifications.setChecked(False)
+    tray.settings_window.apply_settings()
     tray.start_recording("mic")
     time.sleep(0.2)
     tray.stop_recording()
@@ -95,6 +99,7 @@ def test_tooltip_shows_elapsed_time(tray):
 
 def test_auto_stop(tray):
     tray.settings_window.spin_auto_stop.setValue(1)
+    tray.settings_window.apply_settings()
     tray.start_recording("mic")
     time.sleep(0.2)
     tray.rec_started -= 59
@@ -120,3 +125,181 @@ def test_saving_progress_updates_tooltip_and_menu(tray):
     tray.on_save_progress(0.42)
     assert tray.tray_icon.toolTip() == "Saving recording... 42%"
     assert tray.action_stop.text() == "Saving... 42%"
+
+
+# --- settings ---------------------------------------------------------------
+
+def test_settings_are_saved_in_the_config_file_not_the_working_folder(tray, tmp_path):
+    import json
+    with open(gui.CONFIG_FILE) as f:
+        assert json.load(f)["format"] == "WAV"
+    assert not (tmp_path / "settings.json").exists()
+
+
+def test_legacy_settings_are_read_and_moved(tray, tmp_path):
+    import json
+    (tmp_path / "settings.json").write_text(json.dumps({"format": "FLAC", "hk_pause": "ctrl+alt+p"}))
+    os.remove(gui.CONFIG_FILE)
+    window = gui.SettingsWindow()
+    assert window.saved["format"] == "FLAC"
+    assert window.saved["hk_pause"] == "ctrl+alt+p"
+    with open(gui.CONFIG_FILE) as f:
+        assert json.load(f)["format"] == "FLAC"
+
+
+def test_unsaved_edits_are_not_used(tray):
+    tray.settings_window.combo_fmt.setCurrentText("MP3")
+    assert tray.settings["format"] == "WAV"
+    tray.open_settings()  # reopening shows what is really in use
+    assert tray.settings_window.combo_fmt.currentText() == "WAV"
+
+
+# --- exit -------------------------------------------------------------------
+
+def test_exit_while_recording_saves_first(tray, tmp_path):
+    tray.start_recording("mic")
+    time.sleep(0.3)
+    tray.exit_app()
+    assert not getattr(tray, "quit_called", False), "quit before the file was written"
+    assert wait_for(lambda: getattr(tray, "quit_called", False))
+    assert len(os.listdir(tmp_path / "out")) == 1
+
+
+def test_exit_when_idle_quits_at_once(tray):
+    tray.exit_app()
+    assert tray.quit_called
+
+
+# --- pause and resume -------------------------------------------------------
+
+def test_pause_and_resume_from_menu(tray):
+    tray.start_recording("mic")
+    assert tray.action_pause.isEnabled()
+    tray.toggle_pause()
+    assert tray.recorder.paused
+    assert tray.action_pause.text() == "Resume Recording"
+    assert tray.tray_icon.toolTip().startswith("Paused (mic)")
+    tray.toggle_pause()
+    assert not tray.recorder.paused
+    assert tray.action_pause.text() == "Pause Recording"
+    assert tray.tray_icon.toolTip().startswith("Recording (mic)")
+
+
+def test_paused_time_is_not_counted(tray):
+    tray.start_recording("mic")
+    tray.rec_started -= 30
+    tray.toggle_pause()
+    tray.rec_started -= 600  # ten minutes in pause
+    tray.on_recording_tick()
+    assert tray.tray_icon.toolTip() == "Paused (mic) 00:30"
+    tray.toggle_pause()
+    tray.rec_started -= 15
+    tray.on_recording_tick()
+    assert tray.tray_icon.toolTip() == "Recording (mic) 00:45"
+
+
+def test_pause_does_not_use_up_auto_stop(tray):
+    tray.settings_window.spin_auto_stop.setValue(1)
+    tray.settings_window.apply_settings()
+    tray.start_recording("mic")
+    tray.rec_started -= 50
+    tray.toggle_pause()
+    tray.rec_started -= 600
+    tray.on_recording_tick()
+    assert tray.recorder.is_alive() and not tray.recorder.stop_event.is_set()
+    tray.toggle_pause()
+    tray.rec_started -= 10
+    tray.on_recording_tick()
+    assert wait_for(lambda: tray.recorder is None)
+
+
+def test_pause_hotkey_from_other_thread(tray):
+    import threading
+    tray.start_recording("mic")
+    threading.Thread(target=lambda: tray.signals.hotkey.emit("pause")).start()
+    assert wait_for(lambda: tray.recorder.paused)
+    threading.Thread(target=lambda: tray.signals.hotkey.emit("pause")).start()
+    assert wait_for(lambda: not tray.recorder.paused)
+
+
+def test_stop_while_paused_saves(tray, tmp_path):
+    tray.start_recording("mic")
+    time.sleep(0.3)
+    tray.toggle_pause()
+    tray.stop_recording()
+    assert not tray.action_pause.isEnabled()
+    assert wait_for(lambda: tray.recorder is None)
+    assert tray.action_pause.text() == "Pause Recording"
+    assert len(os.listdir(tmp_path / "out")) == 1
+
+
+def test_new_install_defaults(tray, tmp_path):
+    os.remove(gui.CONFIG_FILE)
+    window = gui.SettingsWindow()
+    assert window.saved["device_id"] == "default"
+    assert window.saved["loopback_id"] == "default"
+    assert window.saved["output_folder"] == gui.default_output_folder()
+    assert window.saved["output_folder"].endswith("QuickAudioRecorder")
+    assert os.getcwd() not in window.saved["output_folder"]
+
+
+def menu_items(menu):
+    return [(a.text(), a.isChecked()) for a in menu.actions()]
+
+
+def test_tray_menu_lists_and_chooses_devices(tray):
+    import json
+    tray.refresh_device_menus()
+    mic_items = menu_items(tray.menu_mic)
+    assert mic_items[0] == ("Windows default (Fake Mic)", True)
+    assert ("Fake Mic", False) in mic_items
+    loop_labels = [t for t, _ in menu_items(tray.menu_loop)]
+    assert loop_labels[:2] == ["Windows default output (Fake Speakers)", "Same device as the microphone"]
+
+    next(a for a in tray.menu_loop.actions() if a.text() == "Same device as the microphone").trigger()
+    assert tray.settings["loopback_id"] == "match"
+    with open(gui.CONFIG_FILE) as f:
+        assert json.load(f)["loopback_id"] == "match"
+    assert tray.settings_window.combo_loop.currentData() == "match"
+
+    tray.start_recording("mic")
+    assert tray.recorder.loopback_id == "match"
+
+
+def test_device_plugged_in_later_shows_up(tray, fake_sc):
+    from conftest import FakeDevice
+    fake_sc.mics.append(FakeDevice("Microfono (Jabra SPEAK 510)"))
+    tray.refresh_device_menus()  # what opening the menu does
+    assert "Microfono (Jabra SPEAK 510)" in [t for t, _ in menu_items(tray.menu_mic)]
+    tray.open_settings()
+    combo = tray.settings_window.combo_mic
+    assert "Microfono (Jabra SPEAK 510)" in [combo.itemText(i) for i in range(combo.count())]
+
+
+def test_unplugged_saved_device_is_kept(tray):
+    tray.choose_device("device_id", "Jabra id")
+    tray.refresh_device_menus()
+    assert (gui.NOT_CONNECTED, True) in menu_items(tray.menu_mic)
+    tray.open_settings()
+    assert tray.settings_window.combo_mic.currentData() == "Jabra id"
+    assert tray.settings_window.get_settings()["device_id"] == "Jabra id"
+
+
+def test_warning_shown_even_with_notifications_off(tray, monkeypatch):
+    shown = []
+    monkeypatch.setattr(tray.tray_icon, "showMessage", lambda title, *a: shown.append(title))
+    tray.settings_window.chk_notifications.setChecked(False)
+    tray.settings_window.apply_settings()
+    tray.signals.recording_warning.emit("No sound from 'Fake Mic'")
+    QApplication.instance().processEvents()
+    assert shown == ["Check the recording"]
+
+
+def test_pause_ignored_while_saving(tray):
+    tray.start_recording("mic")
+    time.sleep(0.2)
+    rec = tray.recorder
+    tray.stop_recording()
+    tray.toggle_pause()
+    assert not rec.paused
+    assert wait_for(lambda: tray.recorder is None)

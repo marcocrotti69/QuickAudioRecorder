@@ -8,7 +8,37 @@ import time
 import os
 import lameenc
 import numpy as np
+import re
 import tempfile
+
+# device choices besides a device id
+DEFAULT = "default"  # Windows default, looked up when recording starts
+MATCH = "match"      # loopback only: the output of the same device as the mic
+
+# a source quieter than this (peak) is muted or the wrong device, not just quiet
+SILENCE_PEAK = 1e-4  # -80 dBFS
+SILENCE_CHECK_SECONDS = 30
+
+def device_family(name, device_id=None):
+    """The part that mic and output of the same headset share, None if unknown.
+
+    Windows: the text in brackets of the endpoint name,
+      'Cuffia auricolare con microfono (Yealink BH70 Headset)' -> 'yealink bh70 headset'.
+    Linux (PulseAudio / PipeWire): the card in the device id, without direction and profile,
+      'alsa_input.usb-Yealink_BH70-00.mono-fallback' -> 'usb-yealink_bh70-00',
+      'bluez_output.00_1B_66_AA_BB_CC.1' -> '00_1b_66_aa_bb_cc'.
+    """
+    m = re.search(r"\((.*)\)\s*$", name or "")
+    if m:
+        return m.group(1).strip().lower()
+    m = re.match(r"^(?:alsa|bluez)_(?:input|output|card)\.(.+)\.[^.]+$",
+                 loopback_output_id(device_id or ""))
+    return m.group(1).lower() if m else None
+
+def loopback_output_id(device_id):
+    """The output a loopback device records. On Windows they share the id,
+    on Linux the loopback is the output's monitor: '<output id>.monitor'."""
+    return device_id[:-len(".monitor")] if device_id.endswith(".monitor") else device_id
 
 class PortAudioDevice:
     """
@@ -62,15 +92,18 @@ class RawRecorder(threading.Thread):
     """
     Helper thread to record a single device to a WAV file.
     """
-    def __init__(self, device, filepath, samplerate=44100, channels=2):
+    def __init__(self, device, filepath, samplerate=44100, channels=2, pause_event=None):
         super().__init__()
         self.device = device
         self.filepath = filepath
         self.samplerate = samplerate
         self.channels = channels
         self.stop_event = threading.Event()
+        # shared by all recorders of one recording, so mic and system audio pause together
+        self.pause_event = pause_event or threading.Event()
         self.error = None
         self.frames = 0  # written so far, kept if the device is lost midway
+        self.peak = 0.0  # loudest sample written, to spot a muted source
 
     def _probe_params(self):
         """Find working (samplerate, channels) for this device."""
@@ -110,12 +143,21 @@ class RawRecorder(threading.Thread):
     def run(self):
         try:
             samplerate, channels = self.samplerate, self.channels
-            with sf.SoundFile(self.filepath, mode='w', samplerate=samplerate, channels=channels) as f_wav:
+            # float, not the 16 bit default: normalizing a quiet mic later
+            # would otherwise lift the quantization noise along with the voice
+            with sf.SoundFile(self.filepath, mode='w', samplerate=samplerate, channels=channels,
+                              subtype='FLOAT') as f_wav:
                 with self.device.recorder(samplerate=samplerate, channels=channels) as mic:
                     while not self.stop_event.is_set():
                         data = mic.record(numframes=2048)
+                        if self.pause_event.is_set():
+                            # keep reading while paused, otherwise the device buffer
+                            # fills up and old audio comes out after resuming
+                            continue
                         f_wav.write(data)
                         self.frames += len(data)
+                        if len(data):
+                            self.peak = max(self.peak, float(np.abs(data).max()))
         except Exception as e:
             # an unplugged device ends up here, the WAV keeps what was written
             self.error = str(e) or type(e).__name__
@@ -128,11 +170,12 @@ class AudioRecorder(threading.Thread):
     """
     Orchestrates recording from Microphone, Loopback, or Both.
     """
-    def __init__(self, mic_id, source_mode, output_folder, output_format="mp3", 
+    def __init__(self, mic_id, source_mode, output_folder, output_format="mp3",
                  normalize=False, mono=False, on_finish_callback=None, on_progress=None,
-                 on_notice=None):
+                 on_notice=None, loopback_id=DEFAULT, on_warning=None):
         super().__init__()
-        self.mic_id = mic_id
+        self.mic_id = mic_id or DEFAULT
+        self.loopback_id = loopback_id or DEFAULT
         self.source_mode = source_mode # "mic", "loopback", "both"
         self.output_folder = output_folder
         self.output_format = output_format.lower()
@@ -141,9 +184,11 @@ class AudioRecorder(threading.Thread):
         self.callback = on_finish_callback
         self.on_progress = on_progress  # called with 0..1 while saving
         self.on_notice = on_notice  # called with a message if a device is lost
-        
+        self.on_warning = on_warning  # called with a message, the recording goes on
+
         self.recording = False
         self.stop_event = threading.Event()
+        self.pause_event = threading.Event()
         self.error_message = None
         self.final_filepath = None
         
@@ -153,27 +198,68 @@ class AudioRecorder(threading.Thread):
 
     def _get_device(self, is_loopback):
         if is_loopback:
-            default_speaker = sc.default_speaker()
-            mics = sc.all_microphones(include_loopback=True)
+            return self._get_loopback()
+        if self.mic_id == DEFAULT:
+            return sc.default_microphone()
+        try:
+            return sc.get_microphone(self.mic_id, include_loopback=False)
+        except Exception as e:
+            available = [m.name for m in sc.all_microphones()]
+            raise Exception(
+                f"Microphone '{self.mic_id}' not found, is it plugged in? ({e}) "
+                f"Available: {available}"
+            ) from e
+
+    def _get_loopback(self):
+        mics = sc.all_microphones(include_loopback=True)
+        loopbacks = [m for m in mics if getattr(m, 'isloopback', True)]
+
+        if self.loopback_id == MATCH:
+            mic = self._get_device(is_loopback=False)
+            family = device_family(mic.name, getattr(mic, "id", None))
+            found = next((m for m in loopbacks
+                          if family and device_family(m.name, getattr(m, "id", None)) == family), None)
+            if found:
+                return found
+            # e.g. a USB mic with speakers: no output of its own, record the default one
+            if self.on_warning:
+                self.on_warning("The microphone has no output of its own, "
+                                "recording the default output instead.")
+        elif self.loopback_id != DEFAULT:
+            found = next((m for m in loopbacks
+                          if loopback_output_id(str(m.id)) == loopback_output_id(self.loopback_id)), None)
+            if found:
+                return found
+            raise Exception(
+                f"Output device '{self.loopback_id}' not found, is it plugged in? "
+                f"Available: {[m.name for m in loopbacks]}"
+            )
+
+        default_speaker = sc.default_speaker()
+        speaker_id = getattr(default_speaker, "id", None)
+        loopback_mic = next((m for m in loopbacks
+                             if speaker_id and loopback_output_id(str(m.id)) == speaker_id), None)
+        if not loopback_mic:
             loopback_mic = next((m for m in mics if m.name == default_speaker.name), None)
-            if not loopback_mic:
-                loopback_mic = next((m for m in mics if default_speaker.name in m.name), None)
-            if not loopback_mic:
-                available = [m.name for m in mics if m.isloopback] if any(hasattr(m, 'isloopback') for m in mics) else [m.name for m in mics]
-                raise Exception(
-                    f"No loopback device found for speaker '{default_speaker.name}'. "
-                    f"Available loopback devices: {available}"
-                )
-            return loopback_mic
-        else:
-            try:
-                return sc.get_microphone(self.mic_id, include_loopback=False)
-            except Exception as e:
-                available = [m.name for m in sc.all_microphones()]
-                raise Exception(
-                    f"Microphone '{self.mic_id}' not found ({e}). "
-                    f"Available: {available}"
-                ) from e
+        if not loopback_mic:
+            loopback_mic = next((m for m in mics if default_speaker.name in m.name), None)
+        if not loopback_mic:
+            raise Exception(
+                f"No loopback device found for speaker '{default_speaker.name}'. "
+                f"Available loopback devices: {[m.name for m in loopbacks]}"
+            )
+        return loopback_mic
+
+    def _check_silence(self, warned):
+        """Warns once per source that stays silent for its first 30 s of
+        recording: a muted mic or the wrong output, better known now than at the end."""
+        for r in self.recorders:
+            if r in warned or r.frames < SILENCE_CHECK_SECONDS * r.samplerate:
+                continue
+            warned.add(r)
+            if r.peak < SILENCE_PEAK and self.on_warning:
+                self.on_warning(f"No sound from '{r.device.name}' in the first "
+                                f"{SILENCE_CHECK_SECONDS} s. Muted, or the wrong device?")
 
     def run(self):
         self.recording = True
@@ -192,20 +278,20 @@ class AudioRecorder(threading.Thread):
                 t2 = tempfile.NamedTemporaryFile(suffix=".wav", delete=False).name
                 self.temp_files = [t1, t2]
                 
-                self.recorders.append(RawRecorder(dev_mic, t1))
-                self.recorders.append(RawRecorder(dev_loop, t2))
-                
+                self.recorders.append(RawRecorder(dev_mic, t1, pause_event=self.pause_event))
+                self.recorders.append(RawRecorder(dev_loop, t2, pause_event=self.pause_event))
+
             elif self.source_mode == "loopback":
                 dev = self._get_device(is_loopback=True)
                 t1 = tempfile.NamedTemporaryFile(suffix=".wav", delete=False).name
                 self.temp_files = [t1]
-                self.recorders.append(RawRecorder(dev, t1))
-                
+                self.recorders.append(RawRecorder(dev, t1, pause_event=self.pause_event))
+
             else: # mic
                 dev = self._get_device(is_loopback=False)
                 t1 = tempfile.NamedTemporaryFile(suffix=".wav", delete=False).name
                 self.temp_files = [t1]
-                self.recorders.append(RawRecorder(dev, t1))
+                self.recorders.append(RawRecorder(dev, t1, pause_event=self.pause_event))
 
             # Probe before starting so both sources start close together.
             # The loopback gets asked for the mic's rate first, so mixing
@@ -226,7 +312,9 @@ class AudioRecorder(threading.Thread):
             
             # 3. Wait for the stop signal. A recorder only ends on its own when
             # its device is lost, then stop and save what was captured so far.
+            warned = set()
             while not self.stop_event.wait(0.5):
+                self._check_silence(warned)
                 lost = next((r for r in self.recorders if not r.is_alive()), None)
                 if lost:
                     if self.on_notice:
@@ -277,6 +365,18 @@ class AudioRecorder(threading.Thread):
 
     def stop(self):
         self.stop_event.set()
+
+    def pause(self):
+        """Stops writing audio until resume(). Devices stay open, so resuming is instant."""
+        if not self.stop_event.is_set():
+            self.pause_event.set()
+
+    def resume(self):
+        self.pause_event.clear()
+
+    @property
+    def paused(self):
+        return self.pause_event.is_set()
 
     def _plan_mix(self, sources):
         """Output rate, channels and length, plus a read ratio per source.
@@ -402,3 +502,21 @@ def get_devices(include_loopback=False):
     except Exception as e:
         print(f"Error fetching devices: {e}")
         return []
+
+def get_outputs():
+    """Output devices that can be recorded through loopback."""
+    try:
+        return [{"id": d.id, "name": d.name} for d in sc.all_speakers()]
+    except Exception as e:
+        print(f"Error fetching output devices: {e}")
+        return []
+
+def default_device_names():
+    """(default mic, default output) names for the menus, None if unknown."""
+    names = []
+    for get in (sc.default_microphone, sc.default_speaker):
+        try:
+            names.append(get().name)
+        except Exception:
+            names.append(None)
+    return tuple(names)

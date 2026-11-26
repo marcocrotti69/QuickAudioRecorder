@@ -8,21 +8,48 @@ from PyQt6.QtWidgets import (QApplication, QSystemTrayIcon, QMenu, QMainWindow,
                              QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, 
                              QPushButton, QFileDialog, QMessageBox, QGroupBox, 
                              QLineEdit, QFormLayout, QCheckBox, QSpinBox)
-from PyQt6.QtGui import QIcon, QAction, QColor, QPixmap, QPainter, QBrush, QKeySequence
-from PyQt6.QtCore import pyqtSignal, QObject, Qt, QUrl, QMimeData, QDir, QEvent, QTimer
+from PyQt6.QtGui import QIcon, QAction, QActionGroup, QColor, QPixmap, QPainter, QBrush, QKeySequence
+from PyQt6.QtCore import pyqtSignal, QObject, Qt, QUrl, QMimeData, QDir, QEvent, QTimer, QStandardPaths
 import soundcard as sc
 import keyboard
-from audio_recorder import AudioRecorder, get_devices
+from audio_recorder import AudioRecorder, get_devices, get_outputs, default_device_names, DEFAULT, MATCH
 from clipboard_utils import copy_file_to_clipboard
 
-CONFIG_FILE = "settings.json"
+def config_dir():
+    """Settings live in the user's profile, so they don't depend on the folder
+    the app happens to be started from (a shortcut with another "Start in").
+    Windows: %APPDATA%\\QuickAudioRecorder. Linux: $XDG_CONFIG_HOME (~/.config)/QuickAudioRecorder.
+    macOS: ~/Library/Application Support/QuickAudioRecorder."""
+    if sys.platform == "win32" and os.environ.get("APPDATA"):
+        base = os.environ["APPDATA"]
+    elif sys.platform == "darwin":
+        base = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "QuickAudioRecorder")
 
-def resource_path(relative_path):
-    try:
-        base_path = sys._MEIPASS
-    except Exception:
-        base_path = os.path.abspath(".")
-    return os.path.join(base_path, relative_path)
+CONFIG_DIR = config_dir()
+CONFIG_FILE = os.path.join(CONFIG_DIR, "settings.json")
+# where older versions kept them, read once and moved to CONFIG_FILE
+LEGACY_CONFIG_FILE = "settings.json"
+
+NOT_CONNECTED = "Saved device (not connected)"
+
+def default_output_folder():
+    """Documents\\QuickAudioRecorder, not the folder the app was started from."""
+    docs = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
+    return os.path.normpath(os.path.join(docs or os.path.expanduser("~"), "QuickAudioRecorder"))
+
+def device_choices():
+    """(label, value) lists for the microphone and the system audio source,
+    read fresh each time so a headset plugged in later shows up."""
+    mic_name, out_name = default_device_names()
+    mics = [(f"Windows default ({mic_name})" if mic_name else "Windows default", DEFAULT)]
+    mics += [(m["name"], m["id"]) for m in get_devices(include_loopback=False)]
+    outputs = [(f"Windows default output ({out_name})" if out_name else "Windows default output", DEFAULT),
+               ("Same device as the microphone", MATCH)]
+    outputs += [(o["name"], o["id"]) for o in get_outputs()]
+    return mics, outputs
 
 class SignalManager(QObject):
     recording_finished = pyqtSignal(str, str)
@@ -30,6 +57,7 @@ class SignalManager(QObject):
     progress = pyqtSignal(float)
     hotkey = pyqtSignal(str)
     recording_notice = pyqtSignal(str)  # device lost while recording
+    recording_warning = pyqtSignal(str)  # e.g. a silent source, recording goes on
 
 class HotkeyEdit(QLineEdit):
     """
@@ -113,6 +141,7 @@ class SettingsWindow(QMainWindow):
         self.setGeometry(100, 100, 500, 600)
         
         self.init_ui()
+        self.saved = {}  # what the app uses; edits count only once saved
         self.load_settings()
 
     def init_ui(self):
@@ -121,14 +150,18 @@ class SettingsWindow(QMainWindow):
         container.setLayout(layout)
         self.setCentralWidget(container)
 
-        # Microphone
-        group_mic = QGroupBox("Input Device")
-        layout_mic = QVBoxLayout()
+        # Devices
+        group_mic = QGroupBox("Devices")
+        layout_mic = QFormLayout()
         self.combo_mic = QComboBox()
-        layout_mic.addWidget(self.combo_mic)
+        self.combo_loop = QComboBox()
+        self.combo_loop.setToolTip("Where the system audio (e.g. the people in a call) is recorded from, "
+                                   "in Loopback and Both mode.")
+        layout_mic.addRow("Microphone:", self.combo_mic)
+        layout_mic.addRow("System audio from:", self.combo_loop)
         btn_refresh = QPushButton("Refresh Devices")
         btn_refresh.clicked.connect(self.refresh_devices)
-        layout_mic.addWidget(btn_refresh)
+        layout_mic.addRow("", btn_refresh)
         group_mic.setLayout(layout_mic)
         layout.addWidget(group_mic)
 
@@ -137,7 +170,7 @@ class SettingsWindow(QMainWindow):
         layout_out = QFormLayout()
         
         layout_folder_inner = QHBoxLayout()
-        self.lbl_folder = QLabel(os.getcwd())
+        self.lbl_folder = QLabel(default_output_folder())
         btn_browse = QPushButton("Browse...")
         btn_browse.clicked.connect(self.browse_folder)
         layout_folder_inner.addWidget(self.lbl_folder)
@@ -193,10 +226,12 @@ class SettingsWindow(QMainWindow):
         self.hk_loop = HotkeyEdit()
         self.hk_both = HotkeyEdit()
         self.hk_stop = HotkeyEdit()
+        self.hk_pause = HotkeyEdit()
         layout_hotkeys.addRow("Record Mic:", self.hk_mic)
         layout_hotkeys.addRow("Record Loopback:", self.hk_loop)
         layout_hotkeys.addRow("Record Both:", self.hk_both)
         layout_hotkeys.addRow("Stop Recording:", self.hk_stop)
+        layout_hotkeys.addRow("Pause / Resume:", self.hk_pause)
         group_hotkeys.setLayout(layout_hotkeys)
         layout.addWidget(group_hotkeys)
 
@@ -207,18 +242,37 @@ class SettingsWindow(QMainWindow):
         self.refresh_devices()
 
     def refresh_devices(self):
-        self.combo_mic.clear()
+        """Re-reads the devices, keeping what is selected."""
+        keep_mic = self.combo_mic.currentData() or DEFAULT
+        keep_loop = self.combo_loop.currentData() or DEFAULT
         try:
-            mics = get_devices(include_loopback=False)
-            default_mic = sc.default_microphone()
-            default_index = 0
-            for i, m in enumerate(mics):
-                self.combo_mic.addItem(f"{m['name']}", m['id'])
-                if m['id'] == default_mic.id:
-                    default_index = i
-            self.combo_mic.setCurrentIndex(default_index)
+            mics, outputs = device_choices()
         except Exception as e:
             print(f"Error refreshing devices: {e}")
+            mics, outputs = [("Windows default", DEFAULT)], [("Windows default output", DEFAULT)]
+        for combo, items, keep in ((self.combo_mic, mics, keep_mic), (self.combo_loop, outputs, keep_loop)):
+            combo.clear()
+            for label, value in items:
+                combo.addItem(label, value)
+            self.select_data(combo, keep)
+
+    @staticmethod
+    def select_data(combo, value):
+        idx = combo.findData(value)
+        if idx < 0:
+            # a saved device that isn't plugged in now: keep it rather than switch silently
+            combo.addItem(NOT_CONNECTED, value)
+            idx = combo.count() - 1
+        combo.setCurrentIndex(idx)
+
+    def update_saved(self, key, value):
+        """Saves one setting chosen outside this window (the tray menu)."""
+        data = dict(self.saved, **{key: value})
+        self.write_settings(data)
+        self.saved = data
+        combo = {"device_id": self.combo_mic, "loopback_id": self.combo_loop}.get(key)
+        if combo is not None:
+            self.select_data(combo, value)
 
     def browse_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Select Output Folder", options=QFileDialog.Option.DontUseNativeDialog)
@@ -226,52 +280,76 @@ class SettingsWindow(QMainWindow):
             self.lbl_folder.setText(folder)
 
     def load_settings(self):
-        if os.path.exists(CONFIG_FILE):
+        path = CONFIG_FILE if os.path.exists(CONFIG_FILE) else LEGACY_CONFIG_FILE
+        if os.path.exists(path):
             try:
-                with open(CONFIG_FILE, 'r') as f:
-                    data = json.load(f)
-                    
-                self.lbl_folder.setText(data.get("output_folder", os.getcwd()))
-                fmt_idx = self.combo_fmt.findText(data.get("format", "MP3"))
-                if fmt_idx >= 0: self.combo_fmt.setCurrentIndex(fmt_idx)
-                
-                saved_id = data.get("device_id")
-                if saved_id:
-                    idx = self.combo_mic.findData(saved_id)
-                    if idx >= 0: self.combo_mic.setCurrentIndex(idx)
-
-                mode = data.get("tray_click_mode", "Last Used")
-                mode_idx = self.combo_left_click.findText(mode)
-                if mode_idx >= 0: self.combo_left_click.setCurrentIndex(mode_idx)
-                self.spin_auto_stop.setValue(data.get("auto_stop_min", 0))
-                self.chk_notifications.setChecked(data.get("notifications", True))
-
-                self.chk_mono.setChecked(data.get("mono", False))
-                self.chk_normalize.setChecked(data.get("normalize", False))
-                self.chk_clipboard.setChecked(data.get("clipboard", False))
-                self.chk_delete.setChecked(data.get("delete_after", False))
-                self.chk_delete.setEnabled(self.chk_clipboard.isChecked())
-
-                self.hk_mic.setText(data.get("hk_mic", ""))
-                self.hk_loop.setText(data.get("hk_loop", ""))
-                self.hk_both.setText(data.get("hk_both", ""))
-                self.hk_stop.setText(data.get("hk_stop", ""))
+                with open(path, 'r', encoding='utf-8') as f:
+                    self.set_widgets(json.load(f))
             except Exception as e:
                 print(f"Error loading settings: {e}")
+        self.saved = self.get_settings()
+        if path == LEGACY_CONFIG_FILE and os.path.exists(path):
+            try:
+                self.write_settings(self.saved)
+            except Exception as e:
+                print(f"Error moving settings to {CONFIG_FILE}: {e}")
+
+    def set_widgets(self, data):
+        self.lbl_folder.setText(data.get("output_folder") or default_output_folder())
+        fmt_idx = self.combo_fmt.findText(data.get("format", "MP3"))
+        if fmt_idx >= 0: self.combo_fmt.setCurrentIndex(fmt_idx)
+
+        self.select_data(self.combo_mic, data.get("device_id") or DEFAULT)
+        self.select_data(self.combo_loop, data.get("loopback_id") or DEFAULT)
+
+        mode = data.get("tray_click_mode", "Last Used")
+        mode_idx = self.combo_left_click.findText(mode)
+        if mode_idx >= 0: self.combo_left_click.setCurrentIndex(mode_idx)
+        self.spin_auto_stop.setValue(data.get("auto_stop_min", 0))
+        self.chk_notifications.setChecked(data.get("notifications", True))
+
+        self.chk_mono.setChecked(data.get("mono", False))
+        self.chk_normalize.setChecked(data.get("normalize", False))
+        self.chk_clipboard.setChecked(data.get("clipboard", False))
+        self.chk_delete.setChecked(data.get("delete_after", False))
+        self.chk_delete.setEnabled(self.chk_clipboard.isChecked())
+
+        self.hk_mic.setText(data.get("hk_mic", ""))
+        self.hk_loop.setText(data.get("hk_loop", ""))
+        self.hk_both.setText(data.get("hk_both", ""))
+        self.hk_stop.setText(data.get("hk_stop", ""))
+        self.hk_pause.setText(data.get("hk_pause", ""))
+
+    def show_saved(self):
+        """Drops edits that were never saved, so the window shows what is in use,
+        with the devices plugged in right now."""
+        self.refresh_devices()
+        self.set_widgets(self.saved)
+
+    @staticmethod
+    def write_settings(data):
+        os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+        with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=2)
+
+    def apply_settings(self):
+        data = self.get_settings()
+        self.write_settings(data)
+        self.saved = data
+        self.settings_saved.emit()
 
     def save_settings(self):
-        data = self.get_settings()
         try:
-            with open(CONFIG_FILE, 'w') as f:
-                json.dump(data, f)
-            QMessageBox.information(self, "Settings", "Settings saved successfully.")
-            self.settings_saved.emit()
+            self.apply_settings()
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to save settings: {e}")
+            return
+        QMessageBox.information(self, "Settings", "Settings saved successfully.")
 
     def get_settings(self):
         return {
-            "device_id": self.combo_mic.currentData(),
+            "device_id": self.combo_mic.currentData() or DEFAULT,
+            "loopback_id": self.combo_loop.currentData() or DEFAULT,
             "output_folder": self.lbl_folder.text(),
             "format": self.combo_fmt.currentText(),
             "mono": self.chk_mono.isChecked(),
@@ -284,7 +362,8 @@ class SettingsWindow(QMainWindow):
             "hk_mic": self.hk_mic.text(),
             "hk_loop": self.hk_loop.text(),
             "hk_both": self.hk_both.text(),
-            "hk_stop": self.hk_stop.text()
+            "hk_stop": self.hk_stop.text(),
+            "hk_pause": self.hk_pause.text()
         }
 
 class TrayApplication(QObject):
@@ -292,8 +371,9 @@ class TrayApplication(QObject):
         super().__init__()
         self.app = app
         self.recorder = None
-        self.last_mode = "mic" 
-        
+        self.last_mode = "mic"
+        self.quit_after_save = False
+
         self.signals = SignalManager()
         self.signals.recording_finished.connect(self.on_recording_finished)
         self.signals.saving.connect(self.on_saving)
@@ -301,54 +381,56 @@ class TrayApplication(QObject):
         self.save_percent = -1
         self.signals.hotkey.connect(self.on_hotkey)
         self.signals.recording_notice.connect(self.on_recording_notice)
+        self.signals.recording_warning.connect(self.on_recording_warning)
 
         # ticks while recording: elapsed time in the tooltip, auto stop
         self.rec_timer = QTimer(self)
         self.rec_timer.setInterval(1000)
         self.rec_timer.timeout.connect(self.on_recording_tick)
+        # time recorded = rec_elapsed (before the last pause) + time since rec_started
         self.rec_started = 0
+        self.rec_elapsed = 0
 
-        self.icon_idle_path = resource_path("icon_idle.png")
-        self.icon_rec_path = resource_path("icon_rec.png")
-        self.generate_icons()
-            
-        self.tray_icon = QSystemTrayIcon(QIcon(self.icon_idle_path), self.app)
+        self.icon_idle = self.disc_icon(QColor(80, 80, 80))
+        self.icon_rec = self.disc_icon(QColor(220, 0, 0), "dot")
+        self.icon_paused = self.disc_icon(QColor(230, 170, 0), "bars")
+
+        self.tray_icon = QSystemTrayIcon(self.icon_idle, self.app)
         self.tray_icon.setToolTip("Simple Audio Recorder (Idle)")
         self.tray_icon.activated.connect(self.on_tray_activated)
-        
+
         self.build_menu()
         self.tray_icon.show()
-        
+
         self.settings_window = SettingsWindow()
         self.settings_window.settings_saved.connect(self.register_hotkeys)
-        
+        self.refresh_device_menus()
+
         self.notify("Ready", "Left-click to toggle recording.", QSystemTrayIcon.MessageIcon.Information, 2000)
         self.register_hotkeys()
 
-    def generate_icons(self):
-        if not os.path.exists(self.icon_idle_path):
-            pix = QPixmap(64, 64)
-            pix.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(pix)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setBrush(QBrush(QColor(80, 80, 80)))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(4, 4, 56, 56)
-            painter.end()
-            pix.save(self.icon_idle_path)
+    @property
+    def settings(self):
+        return self.settings_window.saved
 
-        if not os.path.exists(self.icon_rec_path):
-            pix = QPixmap(64, 64)
-            pix.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(pix)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setBrush(QBrush(QColor(220, 0, 0)))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(4, 4, 56, 56)
-            painter.setBrush(QBrush(QColor(255, 255, 255)))
+    @staticmethod
+    def disc_icon(color, mark=None):
+        """Coloured disc, with a white dot (recording) or two bars (paused)."""
+        pix = QPixmap(64, 64)
+        pix.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pix)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(color))
+        painter.drawEllipse(4, 4, 56, 56)
+        painter.setBrush(QBrush(QColor(255, 255, 255)))
+        if mark == "dot":
             painter.drawEllipse(22, 22, 20, 20)
-            painter.end()
-            pix.save(self.icon_rec_path)
+        elif mark == "bars":
+            painter.drawRect(21, 18, 8, 28)
+            painter.drawRect(35, 18, 8, 28)
+        painter.end()
+        return QIcon(pix)
 
     def build_menu(self):
         self.menu = QMenu()
@@ -358,6 +440,9 @@ class TrayApplication(QObject):
         self.action_record_loop.triggered.connect(lambda: self.start_recording("loopback"))
         self.action_record_both = QAction("Start Recording (Both)", self)
         self.action_record_both.triggered.connect(lambda: self.start_recording("both"))
+        self.action_pause = QAction("Pause Recording", self)
+        self.action_pause.triggered.connect(self.toggle_pause)
+        self.action_pause.setEnabled(False)
         self.action_stop = QAction("Stop Recording", self)
         self.action_stop.triggered.connect(self.stop_recording)
         self.action_stop.setEnabled(False)
@@ -365,41 +450,79 @@ class TrayApplication(QObject):
         self.action_settings.triggered.connect(self.open_settings)
         self.action_exit = QAction("Exit", self)
         self.action_exit.triggered.connect(self.exit_app)
-        
+
         self.menu.addAction(self.action_record_mic)
         self.menu.addAction(self.action_record_loop)
         self.menu.addAction(self.action_record_both)
+        self.menu.addAction(self.action_pause)
         self.menu.addAction(self.action_stop)
+        self.menu.addSeparator()
+        # filled each time the menu opens, so a headset plugged in later is listed
+        self.menu_mic = self.menu.addMenu("Microphone")
+        self.menu_loop = self.menu.addMenu("System Audio From")
+        self.menu.aboutToShow.connect(self.refresh_device_menus)
         self.menu.addSeparator()
         self.menu.addAction(self.action_settings)
         self.menu.addAction(self.action_exit)
         self.tray_icon.setContextMenu(self.menu)
 
+    def refresh_device_menus(self):
+        try:
+            mics, outputs = device_choices()
+        except Exception as e:
+            print(f"Error listing devices: {e}")
+            return
+        for menu, items, key in ((self.menu_mic, mics, "device_id"), (self.menu_loop, outputs, "loopback_id")):
+            menu.clear()
+            current = self.settings.get(key) or DEFAULT
+            if current not in [value for _, value in items]:
+                items = items + [(NOT_CONNECTED, current)]
+            group = QActionGroup(menu)
+            for label, value in items:
+                action = menu.addAction(label)
+                action.setCheckable(True)
+                action.setChecked(value == current)
+                group.addAction(action)
+                action.triggered.connect(lambda _=False, k=key, v=value: self.choose_device(k, v))
+
+    def choose_device(self, key, value):
+        try:
+            self.settings_window.update_saved(key, value)
+        except Exception as e:
+            self.tray_icon.showMessage("Error", f"Could not save the device: {e}",
+                                       QSystemTrayIcon.MessageIcon.Critical, 4000)
+
     def register_hotkeys(self):
         try: keyboard.unhook_all_hotkeys() # Ensure no old hotkeys are active
         except: pass
-        settings = self.settings_window.get_settings()
-        hk_mic = settings.get("hk_mic")
-        hk_loop = settings.get("hk_loop")
-        hk_both = settings.get("hk_both")
-        hk_stop = settings.get("hk_stop")
-        try:
-            # keyboard runs callbacks on its own thread, hand them to the Qt thread
-            if hk_mic: keyboard.add_hotkey(hk_mic, lambda: self.signals.hotkey.emit("mic"))
-            if hk_loop: keyboard.add_hotkey(hk_loop, lambda: self.signals.hotkey.emit("loopback"))
-            if hk_both: keyboard.add_hotkey(hk_both, lambda: self.signals.hotkey.emit("both"))
-            if hk_stop: keyboard.add_hotkey(hk_stop, lambda: self.signals.hotkey.emit("stop"))
-        except Exception as e: print(f"Failed to register hotkeys: {e}")
+        settings = self.settings
+        hotkeys = {
+            "mic": settings.get("hk_mic"),
+            "loopback": settings.get("hk_loop"),
+            "both": settings.get("hk_both"),
+            "stop": settings.get("hk_stop"),
+            "pause": settings.get("hk_pause"),
+        }
+        for mode, hk in hotkeys.items():
+            if not hk:
+                continue
+            try:
+                # keyboard runs callbacks on its own thread, hand them to the Qt thread
+                keyboard.add_hotkey(hk, lambda m=mode: self.signals.hotkey.emit(m))
+            except Exception as e:
+                print(f"Failed to register hotkey '{hk}': {e}")
 
     def on_hotkey(self, mode):
+        if mode == "pause":
+            self.toggle_pause()
         # a record hotkey pressed again stops the recording
-        if mode == "stop" or (self.recorder and self.recorder.is_alive()):
+        elif mode == "stop" or (self.recorder and self.recorder.is_alive()):
             self.stop_recording()
         else:
             self.start_recording(mode)
 
     def notify(self, title, msg, icon=QSystemTrayIcon.MessageIcon.Information, ms=2000):
-        if self.settings_window.chk_notifications.isChecked():
+        if self.settings.get("notifications", True):
             self.tray_icon.showMessage(title, msg, icon, ms)
 
     def on_tray_activated(self, reason):
@@ -407,8 +530,7 @@ class TrayApplication(QObject):
             if self.recorder and self.recorder.is_alive():
                 self.stop_recording()
             else:
-                settings = self.settings_window.get_settings()
-                click_mode = settings.get("tray_click_mode", "Last Used")
+                click_mode = self.settings.get("tray_click_mode", "Last Used")
                 target_mode = self.last_mode
                 if click_mode == "Microphone": target_mode = "mic"
                 elif click_mode == "Loopback": target_mode = "loopback"
@@ -416,21 +538,25 @@ class TrayApplication(QObject):
                 self.start_recording(target_mode)
 
     def open_settings(self):
+        if not self.settings_window.isVisible():
+            self.settings_window.show_saved()
         self.settings_window.show()
         self.settings_window.raise_()
         self.settings_window.activateWindow()
 
     def start_recording(self, mode="mic"):
         if self.recorder and self.recorder.is_alive(): return
-        self.last_mode = mode    
-        settings = self.settings_window.get_settings()
-        target_id = settings['device_id']
-        
+        if self.quit_after_save: return
+        self.last_mode = mode
+        settings = self.settings
+
         def finish_callback(path, error):
             self.signals.recording_finished.emit(path if path else "", error if error else "")
 
         self.recorder = AudioRecorder(
-            mic_id=target_id,
+            mic_id=settings.get('device_id') or DEFAULT,
+            loopback_id=settings.get('loopback_id') or DEFAULT,
+            on_warning=self.signals.recording_warning.emit,
             source_mode=mode,
             output_folder=settings['output_folder'],
             output_format=settings['format'],
@@ -444,19 +570,53 @@ class TrayApplication(QObject):
         self.action_record_mic.setEnabled(False)
         self.action_record_loop.setEnabled(False)
         self.action_record_both.setEnabled(False)
+        self.action_pause.setEnabled(True)
         self.action_stop.setEnabled(True)
-        self.tray_icon.setIcon(QIcon(self.icon_rec_path)) 
+        self.tray_icon.setIcon(self.icon_rec)
         self.tray_icon.setToolTip(f"Recording ({mode}) 00:00")
         self.rec_started = time.monotonic()
+        self.rec_elapsed = 0
         self.rec_timer.start()
         self.notify("Started", f"Recording {mode}", QSystemTrayIcon.MessageIcon.NoIcon, 1000)
 
+    def is_paused(self):
+        return bool(self.recorder and self.recorder.paused)
+
+    def elapsed_seconds(self):
+        """Time actually recorded, pauses left out."""
+        if self.is_paused():
+            return self.rec_elapsed
+        return self.rec_elapsed + time.monotonic() - self.rec_started
+
+    def toggle_pause(self):
+        rec = self.recorder
+        # nothing to pause once stop was pressed and the file is being saved
+        if not rec or not rec.is_alive() or rec.stop_event.is_set():
+            return
+        if rec.paused:
+            self.rec_started = time.monotonic()
+            rec.resume()
+            self.action_pause.setText("Pause Recording")
+            self.tray_icon.setIcon(self.icon_rec)
+            self.notify("Resumed", f"Recording {self.last_mode}", QSystemTrayIcon.MessageIcon.NoIcon, 1000)
+        else:
+            self.rec_elapsed = self.elapsed_seconds()
+            rec.pause()
+            self.action_pause.setText("Resume Recording")
+            self.tray_icon.setIcon(self.icon_paused)
+            self.notify("Paused", "Recording paused", QSystemTrayIcon.MessageIcon.NoIcon, 1000)
+        self.update_recording_tooltip()
+
+    def update_recording_tooltip(self):
+        minutes, seconds = divmod(int(self.elapsed_seconds()), 60)
+        state = "Paused" if self.is_paused() else "Recording"
+        self.tray_icon.setToolTip(f"{state} ({self.last_mode}) {minutes:02d}:{seconds:02d}")
+
     def on_recording_tick(self):
-        elapsed = int(time.monotonic() - self.rec_started)
-        minutes, seconds = divmod(elapsed, 60)
-        self.tray_icon.setToolTip(f"Recording ({self.last_mode}) {minutes:02d}:{seconds:02d}")
-        limit = self.settings_window.get_settings()["auto_stop_min"]
-        if limit and elapsed >= limit * 60:
+        self.update_recording_tooltip()
+        limit = self.settings.get("auto_stop_min", 0)
+        # counts recorded time only, a long pause doesn't use up the limit
+        if limit and self.elapsed_seconds() >= limit * 60:
             self.stop_recording()
 
     def stop_recording(self):
@@ -469,6 +629,7 @@ class TrayApplication(QObject):
         self.rec_timer.stop()
         # Encoding a long recording takes a while, show right away that the click worked
         self.action_stop.setEnabled(False)
+        self.action_pause.setEnabled(False)
         self.save_percent = -1
         self.on_save_progress(0.0)
 
@@ -499,6 +660,10 @@ class TrayApplication(QObject):
         painter.end()
         return QIcon(pix)
 
+    def on_recording_warning(self, message):
+        # recording goes on, but this is worth knowing now: shown even with notifications off
+        self.tray_icon.showMessage("Check the recording", message, QSystemTrayIcon.MessageIcon.Warning, 6000)
+
     def on_recording_notice(self, message):
         # the recorder stopped itself, shown even with notifications off
         self.tray_icon.showMessage("Recording", message, QSystemTrayIcon.MessageIcon.Warning, 3000)
@@ -509,23 +674,34 @@ class TrayApplication(QObject):
         self.action_record_mic.setEnabled(True)
         self.action_record_loop.setEnabled(True)
         self.action_record_both.setEnabled(True)
+        self.action_pause.setEnabled(False)
+        self.action_pause.setText("Pause Recording")
         self.action_stop.setEnabled(False)
         self.action_stop.setText("Stop Recording")
-        self.tray_icon.setIcon(QIcon(self.icon_idle_path))
+        self.tray_icon.setIcon(self.icon_idle)
         self.tray_icon.setToolTip("Simple Audio Recorder (Idle)")
         self.recorder = None
-        
+
+        try:
+            self.deliver_recording(path, error)
+        finally:
+            # Exit was chosen while recording: quit now that the file is written
+            if self.quit_after_save:
+                self.quit_app()
+
+    def deliver_recording(self, path, error):
+        """Reports the result and handles the clipboard options."""
         # a partial recording comes back with a path and an error, keep it and warn
         if error and not (path and os.path.exists(path)):
             self.tray_icon.showMessage("Error", f"Recording failed: {error}", QSystemTrayIcon.MessageIcon.Critical, 4000)
             return
-            
-        settings = self.settings_window.get_settings()
+
+        settings = self.settings
         final_path = path
         msg = f"Saved to {os.path.basename(path)}"
         if error:
             msg += f"\nWarning: {error}"
-        
+
         if settings['clipboard'] and os.path.exists(path):
             try:
                 if settings['delete_after']:
@@ -540,19 +716,28 @@ class TrayApplication(QObject):
                 else:
                     msg += "\nCopied to clipboard."
 
-                # Use Robust Clipboard Utility
                 success, status = copy_file_to_clipboard(final_path)
                 if not success:
                     msg += f"\nClipboard Error: {status}"
-                else:
-                    # Optional: Log success?
-                    pass
-                
+
             except Exception as e:
                 msg += f"\nClipboard/Move error: {e}"
 
         self.notify("Finished", msg, QSystemTrayIcon.MessageIcon.Information, 2000)
 
     def exit_app(self):
-        if self.recorder: self.recorder.stop()
+        if self.recorder and self.recorder.is_alive():
+            # quitting now would drop the file being written: stop, save, then quit
+            self.quit_after_save = True
+            self.action_exit.setEnabled(False)
+            self.stop_recording()
+            self.tray_icon.showMessage("Exiting", "Saving the recording first...",
+                                       QSystemTrayIcon.MessageIcon.Information, 2000)
+            return
+        self.quit_app()
+
+    def quit_app(self):
+        try: keyboard.unhook_all_hotkeys()
+        except: pass
+        self.tray_icon.hide()
         self.app.quit()

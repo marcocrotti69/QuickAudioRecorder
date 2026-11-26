@@ -27,3 +27,8 @@ settings.json
 
 # Tests
 .pytest_cache/
+
+# Recordings saved into the project folder while testing
+*.mp3
+*.wav
+*.flac

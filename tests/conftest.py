@@ -65,17 +65,28 @@ class FakeDevice:
 def fake_sc(monkeypatch):
     """Replaces the soundcard module used by audio_recorder with fake devices."""
     mic = FakeDevice("Fake Mic", freq=440.0, channels=1)
-    speaker = types.SimpleNamespace(name="Fake Speakers", id="spk")
+    speaker = types.SimpleNamespace(name="Fake Speakers", id="Fake Speakers")
     loop = FakeDevice("Fake Speakers", freq=1000.0, isloopback=True)
 
+    # extra devices tests can plug in: fake.mics / fake.loops / fake.speakers
     fake = types.SimpleNamespace(
         mic=mic,
         loop=loop,
+        mics=[mic],
+        loops=[loop],
+        speakers=[speaker],
         default_speaker=lambda: speaker,
-        default_microphone=lambda: mic,
-        all_microphones=lambda include_loopback=False: [mic, loop] if include_loopback else [mic],
-        get_microphone=lambda id, include_loopback=False: mic,
+        default_microphone=lambda: fake.mics[0],
     )
+    fake.all_microphones = lambda include_loopback=False: fake.mics + (fake.loops if include_loopback else [])
+    fake.all_speakers = lambda: fake.speakers
+
+    def get_microphone(id, include_loopback=False):
+        found = next((m for m in fake.mics if m.id == id), None)
+        if found is None:
+            raise IndexError(f"no microphone with id {id}")
+        return found
+    fake.get_microphone = get_microphone
     monkeypatch.setattr(audio_recorder, "sc", fake)
     return fake
 

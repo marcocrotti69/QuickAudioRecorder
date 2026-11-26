@@ -74,8 +74,14 @@ https://github.com/user-attachments/assets/14238816-c1ee-4914-9211-5f0007bfe999
 -   **Control:**
     -   **Global Hotkeys:** Start/Stop recording from anywhere (e.g., `Ctrl+Alt+R`).
     -   **Tray Icon:** Left-click to toggle recording immediately.
-    -   **Visual Feedback:** Tray icon turns red while recording (hover it to see how long) and orange while saving, filling up as the file gets written.
-    -   **Auto-Stop:** Optionally stop and save after a set number of minutes.
+    -   **Pause / Resume:** From the tray menu or a hotkey. The paused stretch is left out of the file, and in "Both" mode mic and system audio pause together.
+    -   **Visual Feedback:** Tray icon turns red while recording (hover it to see how long), yellow with two bars while paused, and orange while saving, filling up as the file gets written.
+    -   **Auto-Stop:** Optionally stop and save after a set number of minutes of recording (pauses don't count).
+-   **Devices:**
+    -   **Windows default** microphone and output, looked up when you start recording, so a headset plugged in after the app started is used right away.
+    -   **System audio from the same device as the microphone:** headset with headset, speakerphone with speakerphone, whatever the Windows default output is.
+    -   Switch microphone and system audio source straight from the tray menu. The lists are read again every time the menu opens.
+    -   **Silence check:** if a source stays completely silent for its first 30 seconds (muted mic, wrong output), the tray warns you while you can still fix it.
 -   **Unplug Safety:** If a device is lost mid-recording (unplugged mic, headset out of range), the recording stops and everything captured up to that point is saved. The tray shows which device was lost.
 
 ## Installation
@@ -89,10 +95,12 @@ The exe is built by [GitHub Actions](.github/workflows/release.yml) straight fro
 ## Usage
 
 1.  **Right-click** the tray icon to open **Settings**.
-2.  Select your **Microphone** and **Output Folder**.
+2.  Select your **Microphone**, where **System audio** comes from and the **Output Folder** (default: `Documents\QuickAudioRecorder`).
 3.  Set your **Hotkeys** (optional).
 4.  **Left-click** the tray icon or use a hotkey to start recording.
 5.  Click again to stop. The file is saved and ready to use!
+
+Settings are stored in `%APPDATA%\QuickAudioRecorder\settings.json`. A `settings.json` from an older version, next to where the app was started, is picked up once and moved there. Changes in the Settings window apply only after **Save Settings**. Choosing **Exit** while recording saves the recording first, then quits.
 
 ## Development
 
@@ -106,6 +114,13 @@ pip install pytest
 python -m pytest
 ```
 The tests use fake audio devices, so they run anywhere. If [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) is installed, `tests/test_cable.py` also records a real tone through the cable without touching your default speakers or microphone.
+
+### Linux (experimental)
+Recording, pause, mixing and the tray icon work with PulseAudio or PipeWire, and the tests pass on Linux. Known limits:
+-   **Global hotkeys** use the `keyboard` library, which needs root on Linux and does not work on Wayland at all.
+-   The **tray icon** needs a desktop with a system tray: KDE, Xfce and Cinnamon have one, GNOME needs the AppIndicator extension.
+-   Copying the file to the clipboard falls back to Qt, so the file stays in the clipboard only while the app runs.
+-   Settings are kept in `~/.config/QuickAudioRecorder`.
 
 ### Build from Source
 To create the standalone executable:
