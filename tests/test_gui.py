@@ -1,5 +1,6 @@
 import os
 import time
+import types
 
 import pytest
 
@@ -16,6 +17,15 @@ def tray(fake_sc, tmp_path, monkeypatch):
     monkeypatch.setattr(gui, "CONFIG_FILE", str(tmp_path / "appdata" / "settings.json"))
     monkeypatch.setattr(gui, "sc", fake_sc)
     monkeypatch.setattr(gui.keyboard, "add_hotkey", lambda *a, **k: None)
+    # never touch the real registry / ~/.config/autostart from the GUI tests
+    state = {"on": False}
+    monkeypatch.setattr(gui, "autostart", types.SimpleNamespace(
+        supported=lambda: True,
+        is_enabled=lambda: state["on"],
+        set_enabled=lambda on: state.update(on=on),
+        refresh=lambda: None,
+        state=state,
+    ))
     app = QApplication.instance() or QApplication([])
     t = gui.TrayApplication(app)
     monkeypatch.setattr(t, "quit_app", lambda: setattr(t, "quit_called", True))
@@ -293,6 +303,60 @@ def test_warning_shown_even_with_notifications_off(tray, monkeypatch):
     tray.signals.recording_warning.emit("No sound from 'Fake Mic'")
     QApplication.instance().processEvents()
     assert shown == ["Check the recording"]
+
+
+def save_button_visible(window):
+    from PyQt6.QtCore import QPoint
+    top = window.btn_save.mapTo(window, QPoint(0, 0)).y()
+    return window.btn_save.isVisible() and 0 <= top and top + window.btn_save.height() <= window.height()
+
+
+@pytest.mark.parametrize("width, height", [(1366, 420), (800, 360), (1920, 1040)])
+def test_settings_fit_the_screen(tray, width, height):
+    """A laptop with a short screen (or big scaling) and a large monitor."""
+    from PyQt6.QtCore import QRect
+    window = tray.settings_window
+    tray.open_settings()
+    avail = QRect(0, 0, width, height)
+    window.fit_to_screen(avail)
+    QApplication.instance().processEvents()
+    frame = 40  # title bar the window leaves room for
+    assert window.height() + frame <= height
+    assert window.width() <= width
+    assert avail.contains(window.geometry())
+    assert save_button_visible(window)
+    content = window.form.sizeHint().height() + window.button_bar.sizeHint().height()
+    if content + frame > height:
+        assert window.scroll.verticalScrollBar().maximum() > 0  # the rest scrolls
+    else:
+        assert window.scroll.verticalScrollBar().maximum() == 0  # all visible, no scrolling
+
+
+def test_save_stays_visible_when_the_window_is_shrunk(tray):
+    window = tray.settings_window
+    tray.open_settings()
+    window.resize(window.minimumWidth(), window.minimumHeight())
+    QApplication.instance().processEvents()
+    assert save_button_visible(window)
+
+
+def test_post_processing_title_shows_the_ampersand(tray):
+    from PyQt6.QtWidgets import QGroupBox
+    titles = [g.title() for g in tray.settings_window.findChildren(QGroupBox)]
+    assert "Post-Processing && Clipboard" in titles  # rendered as "Post-Processing & Clipboard"
+
+
+def test_autostart_checkbox_follows_the_system(tray):
+    window = tray.settings_window
+    assert not window.chk_autostart.isChecked()
+    window.chk_autostart.setChecked(True)
+    window.apply_autostart()
+    assert gui.autostart.state["on"]
+    # turned off outside the app (Task Manager): reopening shows the real state
+    gui.autostart.state["on"] = False
+    tray.open_settings()
+    assert not window.chk_autostart.isChecked()
+    assert "autostart" not in window.get_settings(), "kept by the system, not in settings.json"
 
 
 def test_pause_ignored_while_saving(tray):

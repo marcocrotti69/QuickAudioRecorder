@@ -8,12 +8,15 @@ from PyQt6.QtWidgets import (QApplication, QSystemTrayIcon, QMenu, QMainWindow,
                              QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, 
                              QPushButton, QFileDialog, QMessageBox, QGroupBox, 
                              QLineEdit, QFormLayout, QCheckBox, QSpinBox)
-from PyQt6.QtGui import QIcon, QAction, QActionGroup, QColor, QPixmap, QPainter, QBrush, QKeySequence
+from PyQt6.QtWidgets import QScrollArea, QFrame, QStyle
+from PyQt6.QtGui import (QIcon, QAction, QActionGroup, QColor, QPixmap, QPainter, QBrush, QKeySequence,
+                         QGuiApplication, QCursor)
 from PyQt6.QtCore import pyqtSignal, QObject, Qt, QUrl, QMimeData, QDir, QEvent, QTimer, QStandardPaths
 import soundcard as sc
 import keyboard
 from audio_recorder import AudioRecorder, get_devices, get_outputs, default_device_names, DEFAULT, MATCH
 from clipboard_utils import copy_file_to_clipboard
+import autostart
 
 def config_dir():
     """Settings live in the user's profile, so they don't depend on the folder
@@ -138,16 +141,40 @@ class SettingsWindow(QMainWindow):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Settings - Simple Audio Recorder")
-        self.setGeometry(100, 100, 500, 600)
-        
+
         self.init_ui()
         self.saved = {}  # what the app uses; edits count only once saved
         self.load_settings()
+        self.fit_to_screen()
 
     def init_ui(self):
-        layout = QVBoxLayout()
+        # The settings scroll, Save and Close stay at the bottom: on a laptop
+        # at 125-250% scaling the window is taller than the screen otherwise
+        # and the Save button ends up under the taskbar.
+        self.form = QWidget()
+        layout = QVBoxLayout(self.form)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setWidget(self.form)
+
         container = QWidget()
-        container.setLayout(layout)
+        outer = QVBoxLayout(container)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.outer_layout = outer
+        outer.addWidget(self.scroll, 1)
+        self.button_bar = QWidget()
+        bar = QHBoxLayout(self.button_bar)
+        bar.addStretch()
+        btn_close = QPushButton("Close")
+        btn_close.clicked.connect(self.close)
+        self.btn_save = QPushButton("Save Settings")
+        self.btn_save.setDefault(True)
+        self.btn_save.clicked.connect(self.save_settings)
+        bar.addWidget(btn_close)
+        bar.addWidget(self.btn_save)
+        outer.addWidget(self.button_bar)
         self.setCentralWidget(container)
 
         # Devices
@@ -155,6 +182,11 @@ class SettingsWindow(QMainWindow):
         layout_mic = QFormLayout()
         self.combo_mic = QComboBox()
         self.combo_loop = QComboBox()
+        for combo in (self.combo_mic, self.combo_loop):
+            # long names ("Windows default (Cuffia auricolare con microfono (...))")
+            # must not make the window wider than a small screen
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(24)
         self.combo_loop.setToolTip("Where the system audio (e.g. the people in a call) is recorded from, "
                                    "in Loopback and Both mode.")
         layout_mic.addRow("Microphone:", self.combo_mic)
@@ -170,7 +202,9 @@ class SettingsWindow(QMainWindow):
         layout_out = QFormLayout()
         
         layout_folder_inner = QHBoxLayout()
-        self.lbl_folder = QLabel(default_output_folder())
+        # read-only field: a long path scrolls inside it instead of widening the window
+        self.lbl_folder = QLineEdit(default_output_folder())
+        self.lbl_folder.setReadOnly(True)
         btn_browse = QPushButton("Browse...")
         btn_browse.clicked.connect(self.browse_folder)
         layout_folder_inner.addWidget(self.lbl_folder)
@@ -200,11 +234,16 @@ class SettingsWindow(QMainWindow):
         self.chk_notifications = QCheckBox("Show notifications (errors are always shown)")
         self.chk_notifications.setChecked(True)
         layout_tray.addRow(self.chk_notifications)
+        label = "Start with Windows" if sys.platform == "win32" else "Start when I log in"
+        self.chk_autostart = QCheckBox(label)
+        self.chk_autostart.setToolTip("Starts Quick Audio Recorder in the tray when you log in.")
+        self.chk_autostart.setVisible(autostart.supported())
+        layout_tray.addRow(self.chk_autostart)
         group_tray.setLayout(layout_tray)
         layout.addWidget(group_tray)
 
         # Post-Processing
-        group_post = QGroupBox("Post-Processing & Clipboard")
+        group_post = QGroupBox("Post-Processing && Clipboard")  # && shows one &, a single & is a shortcut marker
         layout_post = QVBoxLayout()
         self.chk_normalize = QCheckBox("Normalize Audio (Apply first)")
         self.chk_clipboard = QCheckBox("Copy File to Clipboard")
@@ -234,12 +273,31 @@ class SettingsWindow(QMainWindow):
         layout_hotkeys.addRow("Pause / Resume:", self.hk_pause)
         group_hotkeys.setLayout(layout_hotkeys)
         layout.addWidget(group_hotkeys)
-
-        btn_save = QPushButton("Save Settings")
-        btn_save.clicked.connect(self.save_settings)
-        layout.addWidget(btn_save)
+        layout.addStretch()
 
         self.refresh_devices()
+
+    def fit_to_screen(self, avail=None):
+        """Sizes the window to its content but never past the screen it opens
+        on (the one with the mouse, where the tray menu was), and centres it.
+        `avail` overrides the screen's free area (tests)."""
+        if avail is None:
+            screen = QGuiApplication.screenAt(QCursor.pos()) or self.screen() or QGuiApplication.primaryScreen()
+            avail = screen.availableGeometry()
+        # title bar and borders, known only once shown; a safe guess before
+        frame_h = max(self.frameGeometry().height() - self.height(), 40)
+        frame_w = max(self.frameGeometry().width() - self.width(), 16)
+        scrollbar = self.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent)
+        form = self.form.sizeHint()
+        bar = self.button_bar.sizeHint()
+
+        spacing = max(self.outer_layout.spacing(), 0)  # between the scroll area and the buttons
+        width = min(max(form.width() + scrollbar, bar.width()), avail.width() - frame_w)
+        height = min(form.height() + spacing + bar.height(), avail.height() - frame_h)
+        self.setMinimumSize(min(360, width), min(240, height))
+        self.resize(width, height)
+        self.move(avail.x() + (avail.width() - width - frame_w) // 2,
+                  avail.y() + (avail.height() - height - frame_h) // 2)
 
     def refresh_devices(self):
         """Re-reads the devices, keeping what is selected."""
@@ -287,6 +345,7 @@ class SettingsWindow(QMainWindow):
                     self.set_widgets(json.load(f))
             except Exception as e:
                 print(f"Error loading settings: {e}")
+        self.chk_autostart.setChecked(self.autostart_enabled())
         self.saved = self.get_settings()
         if path == LEGACY_CONFIG_FILE and os.path.exists(path):
             try:
@@ -319,6 +378,22 @@ class SettingsWindow(QMainWindow):
         self.hk_both.setText(data.get("hk_both", ""))
         self.hk_stop.setText(data.get("hk_stop", ""))
         self.hk_pause.setText(data.get("hk_pause", ""))
+        # not in settings.json: the system says whether it starts at login
+        self.chk_autostart.setChecked(self.autostart_enabled())
+
+    @staticmethod
+    def autostart_enabled():
+        try:
+            return autostart.supported() and autostart.is_enabled()
+        except Exception as e:
+            print(f"Error reading start at login: {e}")
+            return False
+
+    def apply_autostart(self):
+        """Turns start at login on or off to match the checkbox."""
+        wanted = self.chk_autostart.isChecked()
+        if autostart.supported() and wanted != self.autostart_enabled():
+            autostart.set_enabled(wanted)
 
     def show_saved(self):
         """Drops edits that were never saved, so the window shows what is in use,
@@ -343,6 +418,12 @@ class SettingsWindow(QMainWindow):
             self.apply_settings()
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to save settings: {e}")
+            return
+        try:
+            self.apply_autostart()
+        except Exception as e:
+            self.chk_autostart.setChecked(self.autostart_enabled())
+            QMessageBox.critical(self, "Error", f"Settings saved, but start at login could not be changed: {e}")
             return
         QMessageBox.information(self, "Settings", "Settings saved successfully.")
 
@@ -405,6 +486,10 @@ class TrayApplication(QObject):
         self.settings_window = SettingsWindow()
         self.settings_window.settings_saved.connect(self.register_hotkeys)
         self.refresh_device_menus()
+        try:
+            autostart.refresh()  # the exe may have moved since start at login was turned on
+        except Exception as e:
+            print(f"Error updating start at login: {e}")
 
         self.notify("Ready", "Left-click to toggle recording.", QSystemTrayIcon.MessageIcon.Information, 2000)
         self.register_hotkeys()
@@ -540,6 +625,8 @@ class TrayApplication(QObject):
     def open_settings(self):
         if not self.settings_window.isVisible():
             self.settings_window.show_saved()
+            # the screen may have changed since last time (laptop on or off the dock)
+            self.settings_window.fit_to_screen()
         self.settings_window.show()
         self.settings_window.raise_()
         self.settings_window.activateWindow()

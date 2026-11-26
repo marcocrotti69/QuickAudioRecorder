@@ -76,6 +76,7 @@ https://github.com/user-attachments/assets/14238816-c1ee-4914-9211-5f0007bfe999
     -   **Tray Icon:** Left-click to toggle recording immediately.
     -   **Pause / Resume:** From the tray menu or a hotkey. The paused stretch is left out of the file, and in "Both" mode mic and system audio pause together.
     -   **Visual Feedback:** Tray icon turns red while recording (hover it to see how long), yellow with two bars while paused, and orange while saving, filling up as the file gets written.
+    -   **Start at login:** "Start with Windows" in the settings adds the app to Task Manager's startup apps (no admin rights needed); on Linux it adds an entry to `~/.config/autostart`. The checkbox always shows the real state, also if you turn it off from Task Manager or your desktop settings.
     -   **Auto-Stop:** Optionally stop and save after a set number of minutes of recording (pauses don't count).
 -   **Devices:**
     -   **Windows default** microphone and output, looked up when you start recording, so a headset plugged in after the app started is used right away.
