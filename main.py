@@ -3,7 +3,25 @@ import re
 import sys
 from PyQt6.QtWidgets import QApplication, QMessageBox
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
-from gui import TrayApplication
+
+LINUX_SOUND_HELP = (
+    "Install it and log out and back in:\n"
+    "  Ubuntu, Debian, Mint:  sudo apt install pipewire-pulse libpulse0\n"
+    "  Fedora:  sudo dnf install pipewire-pulseaudio pulseaudio-libs\n"
+    "  Arch:  sudo pacman -S pipewire-pulse libpulse")
+
+def sound_problem_message(error, platform=None):
+    """What to tell the user when the audio library can't load. On Linux
+    soundcard needs libpulse and a running PulseAudio (or PipeWire) server."""
+    platform = platform or sys.platform
+    if not platform.startswith("linux"):
+        return f"Quick Audio Recorder can't use the audio system:\n{error!r}"
+    if "libpulse" in str(error):
+        what = "The PulseAudio client library (libpulse) is not installed."
+    else:
+        what = ("No sound server is running: Quick Audio Recorder needs "
+                "PulseAudio, or PipeWire with its PulseAudio support (pipewire-pulse).")
+    return f"{what}\n\n{LINUX_SOUND_HELP}\n\nError: {error!r}"
 
 def instance_name():
     """One name per user: a named pipe on Windows, a local socket on Linux/macOS."""
@@ -39,6 +57,17 @@ def main():
         QMessageBox.information(None, "Quick Audio Recorder",
                                 "Quick Audio Recorder is already running, look for it in the system tray.")
         return
+
+    try:
+        # soundcard connects to the sound server on import, so a missing one
+        # shows up here, after Qt is up and can tell the user what to install
+        import soundcard  # noqa: F401
+    except Exception as e:
+        message = sound_problem_message(e)
+        print(message, file=sys.stderr)
+        QMessageBox.critical(None, "Quick Audio Recorder", message)
+        sys.exit(1)
+    from gui import TrayApplication
 
     tray = TrayApplication(app)
 
