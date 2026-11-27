@@ -88,7 +88,7 @@ The defaults (**Microphone: Automatic**, **System audio from: Same device as the
 chmod +x QuickAudioRecorder-linux-x86_64
 ./QuickAudioRecorder-linux-x86_64
 ```
-It runs on Ubuntu 22.04 or newer and on distributions of the same age (Debian 12, recent Fedora and Mint). It uses the desktop's own graphics and sound libraries (`libEGL`, `libpulse`), which every desktop install has.
+It runs on Ubuntu 22.04 or newer and on distributions of the same age (Debian 12, recent Fedora and Mint). It uses the desktop's own graphics and sound libraries (`libEGL`, `libpulse`) and needs a running PulseAudio or PipeWire sound server, which every desktop install has. If something is missing, see [If it doesn't start](#if-it-doesnt-start).
 
 The binaries are built by [GitHub Actions](.github/workflows/release.yml) straight from the tagged source, and each one has a `.sha256` file to check the download against. Some antivirus scanners flag PyInstaller apps in general. If you would rather not trust a binary, [build it yourself](#build-from-source).
 
@@ -98,6 +98,28 @@ The binaries are built by [GitHub Actions](.github/workflows/release.yml) straig
 2.  **Left-click** the tray icon or use a hotkey to start recording; start talking when the icon turns red.
 3.  Pause and resume from the menu or the hotkey if needed.
 4.  Click again to stop. The file is saved and ready to use!
+
+## Linux (experimental)
+Recording, pause, mixing and the tray icon work with PulseAudio or PipeWire, and the tests pass on Linux. Known limits:
+-   **Global hotkeys** use the `keyboard` library, which needs root on Linux and does not work on Wayland at all. Use the tray icon instead.
+-   The **tray icon** needs a desktop with a system tray: KDE, Xfce and Cinnamon have one, GNOME needs the AppIndicator extension.
+-   Copying the file to the clipboard falls back to Qt, so the file stays in the clipboard only while the app runs.
+
+### If it doesn't start
+-   **A window says there is no sound server, or that `libpulse` is missing:** the app records through PulseAudio. Install PipeWire's PulseAudio support (or PulseAudio itself), then log out and back in:
+
+    | Distribution | Command |
+    |---|---|
+    | Ubuntu, Debian, Mint | `sudo apt install pipewire-pulse libpulse0` |
+    | Fedora | `sudo dnf install pipewire-pulseaudio pulseaudio-libs` |
+    | Arch | `sudo pacman -S pipewire-pulse libpulse` |
+
+    `pactl info` shows whether a server is running.
+-   **Nothing appears at all:** start it from a terminal to see the error. A message about the Qt platform plugin `xcb` means some graphics libraries are missing, usually on minimal installs:
+    ```bash
+    sudo apt install libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libegl1
+    ```
+-   **Running but no icon:** your desktop has no system tray (see above).
 
 ## Development
 
@@ -112,11 +134,7 @@ python -m pytest
 ```
 The tests use fake audio devices, so they run anywhere, Windows and Linux. If [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) is installed, `tests/test_cable.py` also records a real tone through the cable without touching your default speakers or microphone.
 
-### Linux (experimental)
-Recording, pause, mixing and the tray icon work with PulseAudio or PipeWire, and the tests pass on Linux. Known limits:
--   **Global hotkeys** use the `keyboard` library, which needs root on Linux and does not work on Wayland at all.
--   The **tray icon** needs a desktop with a system tray: KDE, Xfce and Cinnamon have one, GNOME needs the AppIndicator extension.
--   Copying the file to the clipboard falls back to Qt, so the file stays in the clipboard only while the app runs.
+On Linux the tests need a running sound server, since `soundcard` connects to it on import: on a headless machine or in CI install `pulseaudio` and run `pulseaudio --start` first, as the [release workflow](.github/workflows/release.yml) does.
 
 ### Build from Source
 To create the standalone executable:
