@@ -45,6 +45,7 @@ Pick the devices in the settings or straight from the tray menu (**Microphone** 
 
 ### Output and post-processing
 -   **MP3, WAV or FLAC**, saved to `Documents\QuickAudioRecorder` unless you choose another folder.
+-   **FLAC 16 kHz:** lossless, at the rate speech recognition works at (Whisper and similar tools turn everything into 16 kHz anyway), about a third of a normal FLAC: 26 minutes of mono speech, ~47 MB as FLAC, ~15 MB as FLAC 16 kHz. The recording runs at the device rate and is low-pass filtered and resampled when saved. Right for meetings and transcription, not for music.
 -   **Save as mono:** smaller files and plenty for voice. MP3 is encoded at 64 kbps mono instead of 192 kbps stereo, about a third of the size (an hour: ~29 MB instead of ~86 MB); WAV and FLAC are half the size. Microphones and call audio are mono anyway, so meetings lose nothing.
 -   **Normalize:** adjusts the volume after recording. In "Both" mode mic and system audio are leveled separately first, so a quiet voice is not buried under loud system audio.
 -   **Clipboard:** copies the file to the clipboard, optionally moving it to the temp folder first so your output folder stays clean.

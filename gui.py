@@ -214,7 +214,10 @@ class SettingsWindow(QMainWindow):
         layout_folder_inner.addWidget(btn_browse)
         
         self.combo_fmt = QComboBox()
-        self.combo_fmt.addItems(["MP3", "WAV", "FLAC"])
+        self.combo_fmt.addItems(["MP3", "WAV", "FLAC", "FLAC 16 kHz"])
+        self.combo_fmt.setToolTip("FLAC 16 kHz: lossless at the rate speech recognition uses "
+                                  "(Whisper and the like), about a third of a normal FLAC. "
+                                  "Fine for meetings and transcription, not for music.")
         self.chk_mono = QCheckBox("Save as mono (smaller files, plenty for voice)")
         self.chk_mono.setToolTip("MP3: 64 kbps instead of 192, about a third of the size. "
                                  "WAV and FLAC: half the size. Meeting audio loses nothing: "

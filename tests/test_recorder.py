@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
+import audio_recorder
 from conftest import dominant_freq, record
 
 
@@ -46,6 +47,48 @@ def test_mono_mp3_is_a_third_of_the_size(fake_sc, tmp_path):
     assert 170 < rate(stereo) < 210, f"stereo {rate(stereo):.0f} kbps"
     data, sr = sf.read(mono)
     assert abs(dominant_freq(data, sr) - 1000) < 5  # still the same sound
+
+
+def test_flac_16khz_is_resampled_and_keeps_the_sound(fake_sc, tmp_path):
+    """The "FLAC 16 kHz" choice: a .flac at 16 kHz, same length, same tone."""
+    path, error = record(tmp_path, "both", seconds=1.0, output_format="FLAC 16 kHz", mono=True)
+    assert not error
+    assert path.endswith(".flac")
+    info = sf.info(path)
+    assert info.samplerate == 16000 and info.channels == 1
+    data, sr = sf.read(path, always_2d=True)
+    spectrum = np.abs(np.fft.rfft(data[:, 0]))
+    freqs = np.fft.rfftfreq(len(data), 1 / sr)
+    for f in (440, 1000):
+        assert spectrum[np.abs(freqs - f) < 3].max() > spectrum.max() * 0.3, f"{f} Hz missing"
+
+
+@pytest.mark.parametrize("in_rate", [48000, 44100])
+def test_downsampler_filters_aliases_and_keeps_timing(in_rate):
+    t = np.arange(in_rate * 2) / in_rate
+
+    def resample(x, block):
+        d = audio_recorder.Downsampler(in_rate, 16000, 1)
+        out = [d.process(x[i:i + block]) for i in range(0, len(x), block)]
+        return np.concatenate(out + [d.finish(len(x))])[:, 0]
+
+    def level(y, f):  # amplitude of f in y, away from the edges
+        y = y[2000:-2000]
+        n = np.arange(len(y)) / 16000
+        return 2 * abs(np.mean(y * np.exp(-2j * np.pi * f * n)))
+
+    speech = resample(0.5 * np.sin(2 * np.pi * 1000 * t)[:, None], 65536)
+    assert len(speech) == 32000
+    assert abs(level(speech, 1000) - 0.5) < 0.01
+    # 12 kHz is above the new Nyquist: it must not fold back to 4 kHz
+    alias = resample(0.5 * np.sin(2 * np.pi * 12000 * t)[:, None], 65536)
+    assert level(alias, 4000) < 0.5 * 1e-3  # below -60 dB
+    # a click at 1.0 s stays at 1.0 s, whatever the block size
+    click = np.zeros((in_rate * 2, 1))
+    click[in_rate] = 1
+    a, b = resample(click, 65536), resample(click, 1000)
+    assert int(np.argmax(a)) == 16000
+    assert np.allclose(a, b)
 
 
 def test_normalize_lifts_quiet_recording(fake_sc, tmp_path):

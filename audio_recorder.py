@@ -25,6 +25,78 @@ AUTO = "auto"
 # one; 64 kbps mono is plenty for speech (meetings, notes) and a third of the size.
 MP3_BITRATE = {1: 64, 2: 192}
 
+# "FLAC 16 kHz": lossless at the rate speech recognition works at (Whisper
+# turns everything into 16 kHz mono), about a third of a 44.1/48 kHz FLAC.
+# Recording still runs at the device rate, the file is resampled when saved.
+SPEECH_FORMAT = "flac 16 khz"
+SPEECH_RATE = 16000
+
+
+class Downsampler:
+    """Streaming resampler to a lower rate, numpy only (no scipy in the build).
+
+    Low-pass first (windowed sinc at 0.45 x the output rate, FFT convolution so
+    long recordings stay fast), then linear interpolation at the output times:
+    after the filter the signal sits far below the input Nyquist, so the
+    interpolation adds little error. Feed blocks to process(), then finish().
+    """
+
+    def __init__(self, in_rate, out_rate, channels, transition_hz=1000):
+        self.ratio = in_rate / out_rate
+        cutoff = 0.45 * out_rate / in_rate  # cycles per input sample
+        taps = int(5.5 * in_rate / transition_hz) | 1  # Blackman window: transition ~5.5/taps
+        m = np.arange(taps) - (taps - 1) / 2
+        h = 2 * cutoff * np.sinc(2 * cutoff * m) * np.blackman(taps)
+        self.h = h / h.sum()
+        self.taps = taps
+        self.delay = (taps - 1) // 2  # linear phase: output lags input by this much
+        self.channels = channels
+        self.hist = np.zeros((taps - 1, channels))  # input tail for the next block
+        self.to_drop = self.delay
+        self.buf = np.zeros((0, channels))  # filtered samples not interpolated yet
+        self.buf_start = 0  # input index of buf[0]
+        self.next_out = 0  # index of the next output sample
+        self._spectra = {}
+
+    def _filter(self, x):
+        full = np.concatenate((self.hist, x))
+        self.hist = full[-(self.taps - 1):]
+        nfft = 1 << (len(full) - 1).bit_length()
+        if nfft not in self._spectra:
+            self._spectra[nfft] = np.fft.rfft(self.h, nfft)
+        # circular convolution: only the first taps-1 outputs wrap, and those are dropped
+        y = np.fft.irfft(np.fft.rfft(full, nfft, axis=0) * self._spectra[nfft][:, None], nfft, axis=0)
+        y = y[self.taps - 1:len(full)]
+        if self.to_drop:
+            k = min(self.to_drop, len(y))
+            y, self.to_drop = y[k:], self.to_drop - k
+        self.buf = np.concatenate((self.buf, y))
+
+    def _emit(self, limit=None):
+        end = self.buf_start + len(self.buf)  # input index after the last filtered sample
+        last = int(np.floor((end - 1) / self.ratio)) if end else -1
+        if limit is not None:
+            last = min(last, limit - 1)
+        if last < self.next_out:
+            return np.zeros((0, self.channels), dtype='float32')
+        pos = np.arange(self.next_out, last + 1) * self.ratio - self.buf_start
+        idx = np.arange(len(self.buf))
+        out = np.column_stack([np.interp(pos, idx, self.buf[:, c]) for c in range(self.channels)])
+        self.next_out = last + 1
+        keep_from = min(max(int(np.floor(self.next_out * self.ratio)) - self.buf_start, 0), len(self.buf))
+        self.buf = self.buf[keep_from:]
+        self.buf_start += keep_from
+        return out.astype('float32')
+
+    def process(self, block):
+        self._filter(np.asarray(block, dtype=np.float64).reshape(-1, self.channels))
+        return self._emit()
+
+    def finish(self, in_frames):
+        """The last samples, `in_frames` being the total input length."""
+        self._filter(np.zeros((self.delay, self.channels)))
+        return self._emit(limit=int(round(in_frames / self.ratio)))
+
 # a source quieter than this (peak) is muted or the wrong device, not just quiet
 SILENCE_PEAK = 1e-4  # -80 dBFS
 SILENCE_CHECK_SECONDS = 30
@@ -221,6 +293,9 @@ class AudioRecorder(threading.Thread):
         self.source_mode = source_mode # "mic", "loopback", "both"
         self.output_folder = output_folder
         self.output_format = output_format.lower()
+        self.target_rate = None  # None: keep the device rate
+        if self.output_format == SPEECH_FORMAT:
+            self.output_format, self.target_rate = "flac", SPEECH_RATE
         self.normalize = normalize
         self.mono = mono
         self.callback = on_finish_callback
@@ -536,7 +611,8 @@ class AudioRecorder(threading.Thread):
         # progress over all passes: per-source peaks, mix peak, final write.
         # Encoding is far slower than scanning for peaks, so it counts more
         # (measured on a 30 min recording: mp3 ~25x, wav/flac ~3x a scan)
-        write_cost = 25 if self.output_format == "mp3" else 3
+        # (resampling to 16 kHz makes a FLAC write ~3.4x slower: ~10x a scan)
+        write_cost = 25 if self.output_format == "mp3" else 10 if self.target_rate else 3
         total = length * write_cost
         if self.normalize:
             total += length
@@ -586,9 +662,23 @@ class AudioRecorder(threading.Thread):
                 f_mp3.write(encoder.flush())
         else:
             # WAV or FLAC, soundfile picks the container from the extension
-            with sf.SoundFile(path, 'w', samplerate=samplerate, channels=channels) as f_out:
+            out_rate = samplerate
+            if self.target_rate and samplerate > self.target_rate:
+                out_rate = self.target_rate
+            down = Downsampler(samplerate, out_rate, channels) if out_rate != samplerate else None
+            with sf.SoundFile(path, 'w', samplerate=out_rate, channels=channels) as f_out:
                 for b in blocks():
-                    f_out.write(tick(b, write_cost) * gain)
+                    b = tick(b, write_cost) * gain
+                    if down:
+                        # the filter can overshoot a normalized peak a little: clip,
+                        # libsndfile would wrap around when converting to 16 bit
+                        b = np.clip(down.process(b), -1.0, 1.0)
+                    if len(b):
+                        f_out.write(b)
+                if down:
+                    tail = np.clip(down.finish(length), -1.0, 1.0)
+                    if len(tail):
+                        f_out.write(tail)
 
 def get_devices(include_loopback=False):
     try:
